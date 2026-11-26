@@ -32,6 +32,17 @@ from .features.tree_builder import build_statement_tree, flatten
 
 logger = logging.getLogger(__name__)
 
+DUPLICATE_INPUT_KEY_COLUMNS = (
+    "cve_id",
+    "commit_hash",
+    "language",
+    "file",
+    "method",
+    "vulnerable_code",
+    "fixed_code",
+)
+_MISSING_DUPLICATE_KEY_VALUE = object()
+
 _STATEMENT_RECORD_COLUMNS: List[str] = [f.name for f in fields(StatementRecord)]
 
 
@@ -81,6 +92,7 @@ class FeatureExtractionPipeline:
         df = normalize_dataframe(df)
         stats = FeaturePipelineStats(total_input_rows=len(df))
         rows: List[dict] = []
+        seen_input_keys = set()
 
         for index, row in df.iterrows():
             raw_lang = str(row.get("language", "") or "").strip().lower()
@@ -101,7 +113,7 @@ class FeatureExtractionPipeline:
                 stats.skipped_no_code += 1
                 continue
 
-            base_meta: Dict[str, str] = {
+            row_meta: Dict[str, str] = {
                 "cve_id": str(row.get("cve_id", "") or ""),
                 "vulnerability_type": str(row.get("vulnerability_type", "") or ""),
                 "commit_hash": str(row.get("commit_hash", "") or ""),
@@ -109,60 +121,34 @@ class FeatureExtractionPipeline:
                 "file": str(row.get("file", "") or ""),
                 "method": str(row.get("method", "") or ""),
             }
-            id_base = f"{base_meta['repo']}:{base_meta['file']}:{base_meta['method']}:{index}"
-            is_unchanged = has_vulnerable_code and has_fixed_code and vulnerable_code.strip() == fixed_code.strip()
+            id_prefix = f"{row_meta['repo']}:{row_meta['file']}:{row_meta['method']}"
 
             try:
-                if is_unchanged:
-                    safe_meta = {**base_meta, "vulnerability_type": "none"}
-                    safe_roots, _safe_source = build_statement_tree(
-                        vulnerable_code, language, schema, f"{id_base}:unchanged"
-                    )
-                    if not safe_roots:
-                        stats.skipped_no_code += 1
-                        continue
-                    self._emit(safe_roots, schema, language, safe_meta, "unchanged", force_label_zero=True, rows=rows, stats=stats)
-
-                elif has_vulnerable_code and has_fixed_code:
-                    v_roots, v_source = build_statement_tree(vulnerable_code, language, schema, f"{id_base}:vulnerable")
-                    f_roots, f_source = build_statement_tree(fixed_code, language, schema, f"{id_base}:fixed_ref")
-                    label_statements(v_roots, f_roots, v_source, f_source)
-                    self._emit(v_roots, schema, language, base_meta, "vulnerable", force_label_zero=False, rows=rows, stats=stats)
-
-                    fixed_safe_meta = {**base_meta, "vulnerability_type": "none"}
-                    fixed_safe_roots, _fs_source = build_statement_tree(
-                        fixed_code, language, schema, f"{id_base}:fixed"
-                    )
-                    self._emit(fixed_safe_roots, schema, language, fixed_safe_meta, "fixed", force_label_zero=True, rows=rows, stats=stats)
-
-                    if not v_roots and not fixed_safe_roots:
-                        stats.skipped_no_code += 1
-
-                elif has_vulnerable_code and not has_fixed_code:
-                    # Unpaired vulnerable row (e.g. code_vulnerabilities.csv or CVEFixes safety="vulnerable")
-                    v_roots, _v_source = build_statement_tree(vulnerable_code, language, schema, f"{id_base}:vulnerable")
-                    if not v_roots:
-                        stats.skipped_no_code += 1
-                        continue
-                    self._emit_unpaired_vulnerable(v_roots, schema, language, base_meta, rows=rows, stats=stats)
-
-                else:
-                    # Unpaired safe/fixed row (e.g. CVEFixes safety="safe")
-                    fixed_safe_meta = {**base_meta, "vulnerability_type": "none"}
-                    fixed_safe_roots, _fs_source = build_statement_tree(
-                        fixed_code, language, schema, f"{id_base}:fixed"
-                    )
-                    if not fixed_safe_roots:
-                        stats.skipped_no_code += 1
-                        continue
-                    self._emit(fixed_safe_roots, schema, language, fixed_safe_meta, "fixed", force_label_zero=True, rows=rows, stats=stats)
-
+                v_roots, v_source = build_statement_tree(vulnerable_code, language, schema, id_prefix)
+                f_roots, f_source = build_statement_tree(
+                    fixed_code if isinstance(fixed_code, str) else "", language, schema, id_prefix
+                )
             except Exception as e:
                 logger.warning(f"Statement extraction failed at row {index}: {e}")
                 stats.skipped_extraction_failure += 1
                 continue
 
-        output_df = pd.DataFrame(rows, columns=_STATEMENT_RECORD_COLUMNS) if rows else pd.DataFrame(columns=_STATEMENT_RECORD_COLUMNS)
+            if not v_roots:
+                stats.skipped_no_code += 1
+                continue
+
+            label_statements(v_roots, f_roots, v_source, f_source)
+
+            flat_nodes = flatten(v_roots)
+            id_to_node = {n.statement_id: n for n in flat_nodes}
+
+            for node in flat_nodes:
+                record = extract_features(node, id_to_node, schema, language, row_meta)
+                rows.append(record.__dict__)
+                if record.label:
+                    stats.total_positive_labels += 1
+
+        output_df = pd.DataFrame(rows)
         stats.total_output_rows = len(output_df)
 
         return output_df, stats
