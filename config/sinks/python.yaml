@@ -1,0 +1,8 @@
+language: python
+rules:
+  is_process_exec: {cwe: CWE-78, exact: [os.system, subprocess.run, subprocess.Popen, subprocess.call]}
+  is_db_query: {cwe: CWE-89, suffix: [.execute, .raw]}
+  is_dynamic_eval: {cwe: CWE-94, exact: [eval, exec]}
+  is_deserialization: {cwe: CWE-502, exact: [pickle.loads, yaml.load]}
+  is_file_io: {cwe: CWE-22, exact: [open, os.remove, os.unlink]}
+  is_network_call: {cwe: CWE-918, substring: [requests., urllib.]}

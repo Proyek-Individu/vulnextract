@@ -78,6 +78,24 @@ class TestSharedFeatureOutput(unittest.TestCase):
             self.assertEqual(len(pd.read_csv(output_path)), 1)
             self.assertEqual(rerun.attrs["skipped_duplicate_output_rows"], 1)
 
+    def test_identical_occurrences_in_batch_are_kept_and_rerun_is_idempotent(self):
+        base = {
+            "cve_id": "CVE-REPEAT", "commit_hash": "hash", "language": "javascript",
+            "file_path": "min.js", "function_name": "f", "line_start": 1,
+            "line_end": 1, "raw_text": "x()", "origin": "vulnerable",
+            "label": 0, "num_direct_children": 0,
+        }
+        batch = pd.DataFrame([{**base, "statement_id": f"id#{i}"} for i in range(1, 4)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "features.csv"
+            append_statement_features(batch, output_path)
+            self.assertEqual(len(pd.read_csv(output_path)), 3)
+            rerun = batch.copy()
+            append_statement_features(rerun, output_path)
+            self.assertEqual(len(pd.read_csv(output_path)), 3)
+            self.assertEqual(rerun.attrs["skipped_duplicate_output_rows"], 3)
+            self.assertTrue((pd.read_csv(output_path)["num_direct_children"] == 0).all())
+
     def test_reorders_matching_schema_and_rejects_different_schema_unchanged(self):
         original = pd.DataFrame({"first": ["old"], "second": ["value"]})
         reordered = pd.DataFrame({"second": ["new"], "first": ["row"]})

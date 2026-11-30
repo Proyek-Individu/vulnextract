@@ -60,6 +60,20 @@ class TestNewStatementNodeMappings(unittest.TestCase):
         self.assertEqual(roots[0].ast_node.type, "future_import_statement")
         self.assertEqual(roots[0].statement_type, "import")
 
+    def test_feature_pipeline_skips_non_code_vendor_and_unknown_snippets(self):
+        frame = pd.DataFrame([
+            {"cve_id": "CVE-FILTER-1", "language": "python", "file": "messages.po",
+             "vulnerable_code": "def f(): return 1", "fixed_code": ""},
+            {"cve_id": "CVE-FILTER-2", "language": "javascript", "file": "vendor/lib.min.js",
+             "vulnerable_code": "function f(){ return 1; }", "fixed_code": ""},
+            {"cve_id": "CVE-FILTER-3", "file": "", "vulnerable_code": "opaque payload", "fixed_code": ""},
+        ])
+        output, stats = FeatureExtractionPipeline().process_dataframe(frame)
+        self.assertTrue(output.empty)
+        self.assertEqual(stats.skipped_non_code_extensions, {".po": 1})
+        self.assertEqual(stats.skipped_minified_vendor, 1)
+        self.assertEqual(stats.skipped_unknown_language, 1)
+
     def test_switch_cases_and_catches_each_add_cyclomatic_contribution(self):
         roots, _source, schema = self._tree(
             "javascript",
@@ -76,6 +90,8 @@ class TestNewStatementNodeMappings(unittest.TestCase):
         catches = [r for r in records.values() if r.statement_type == "catch"]
         self.assertEqual(len(cases), 2)
         self.assertEqual([r.cyclomatic_contribution for r in cases], [1, 1])
+        switch = next(r for r in records.values() if r.statement_type == "switch")
+        self.assertEqual(switch.cyclomatic_contribution, 0)
         self.assertEqual(len(catches), 1)
         self.assertEqual(catches[0].cyclomatic_contribution, 1)
         cleanup = next(
@@ -136,7 +152,7 @@ class TestNewStatementNodeMappings(unittest.TestCase):
         )
         self.assertEqual(imported_record.call_target_kind, "third_party")
 
-    def test_go_select_case_branches_contribute_to_complexity(self):
+    def test_go_switch_contributes_zero_to_complexity(self):
         roots, _source, schema = self._tree(
             "go",
             "func f(ch chan int) {\n select {\n case <-ch:\n  a()\n case ch <- 1:\n  b()\n }\n}",
@@ -145,7 +161,35 @@ class TestNewStatementNodeMappings(unittest.TestCase):
         record = extract_features(
             select_node, {node.statement_id: node for node in flatten(roots)}, schema, "go", {}
         )
-        self.assertEqual(record.cyclomatic_contribution, 2)
+        self.assertEqual(record.cyclomatic_contribution, 0)
+
+    def test_go_error_guard_body_marks_direct_statements_as_error_handling(self):
+        roots, _, schema = self._tree("go", "func f(err error) error { if err != nil { return err }; return nil }")
+        flat = flatten(roots)
+        records = [extract_features(n, {x.statement_id: x for x in flat}, schema, "go", {}) for n in flat]
+        guarded_return = next(r for r in records if r.raw_text == "return err")
+        self.assertTrue(guarded_return.inside_error_handler)
+        self.assertTrue(guarded_return.is_error_handling_statement)
+        unguarded_return = next(r for r in records if r.raw_text == "return nil")
+        self.assertFalse(unguarded_return.is_error_handling_statement)
+
+    def test_outer_call_names_drop_arguments_and_truncate_chains(self):
+        examples = {
+            "go": "func f() { log.With(\"ctx\").Infof(\"value %s\", value) }",
+            "python": "def f(value):\n    (\"prefix \" + value).strip().lower()\n",
+            "typescript": "function f(xs: string[]) { xs.map(x => transform(x)).filter(Boolean); }",
+        }
+        expected = {"go": "log.With", "python": "strip", "typescript": "xs.map"}
+        for language, source in examples.items():
+            roots, _, schema = self._tree(language, source)
+            flat = flatten(roots)
+            call_record = next(
+                extract_features(node, {n.statement_id: n for n in flat}, schema, language, {})
+                for node in flat
+                if node.statement_type in {"call_expr", "expr_stmt"}
+                and extract_features(node, {n.statement_id: n for n in flat}, schema, language, {}).num_calls
+            )
+            self.assertEqual(call_record.top_level_call_name, expected[language])
 
     def test_node_builtin_import_alias_is_classified_as_stdlib(self):
         roots, _source, schema = self._tree(
@@ -196,7 +240,8 @@ class TestNewStatementNodeMappings(unittest.TestCase):
         self.assertTrue(backtick.is_process_exec)
         include = next(record for record in records if "include" in record.raw_text)
         self.assertTrue(include.is_file_io)
-        self.assertTrue(include.is_dynamic_eval)
+        self.assertFalse(include.is_dynamic_eval)
+        self.assertTrue(include.is_dynamic_include)
 
     def test_unknown_statement_nodes_are_counted_and_logged_once(self):
         frame = pd.DataFrame([{

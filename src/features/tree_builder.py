@@ -15,6 +15,7 @@ statement boundaries never drift from the existing flat pair pipeline's.
 """
 
 from dataclasses import dataclass, field
+import re
 from typing import Dict, List, Optional, Tuple
 
 from src.extractors import get_extractor
@@ -45,6 +46,7 @@ class StatementNode:
     parent_block_type: str
     field_name: Optional[str]
     source_line_offset: int = 0
+    parse_status: str = "ok"
     children: List["StatementNode"] = field(default_factory=list)
     # Set by labeler.py after the tree is built; 0 (unchanged) by default —
     # only statements the vulnerable/fixed diff identifies as actually
@@ -172,6 +174,7 @@ def build_statement_tree(
 
     source_bytes = effective_source.encode("utf-8")
     tree = parser.parse(source_bytes)
+    parse_status = "failed" if tree.root_node.has_error else "ok"
 
     func_node = BaseMethodExtractor.find_enclosing_function(tree.root_node, function_node_types)
     body = None
@@ -227,6 +230,18 @@ def build_statement_tree(
                     and child_field == "communication"
                 )
                 if kind == "statement" and not is_select_case_head:
+                    fragment = child.text.decode("utf-8", errors="replace").lower()
+                    if schema.language == "php" and re.search(r"\$\(\s*['\"]#|\.val\(\s*\)", fragment):
+                        if not cursor.goto_next_sibling():
+                            break
+                        continue
+                    if schema.language == "php" and child.type == "expression_statement":
+                        if any(marker in fragment for marker in (
+                            "laumaillé", "laumaille", "merchantability", "permission is hereby granted",
+                        )):
+                            if not cursor.goto_next_sibling():
+                                break
+                            continue
                     stype = schema.refine_statement_type(child) or schema.statement_type_map.get(child.type, child.type)
                     node = StatementNode(
                         ast_node=child,
@@ -237,6 +252,7 @@ def build_statement_tree(
                         parent_block_type=new_block_type,
                         field_name=child_field,
                         source_line_offset=source_offset,
+                        parse_status=parse_status,
                     )
                     node.children = walk_container(child, node.statement_id, nesting_depth + 1, new_block_type)
                     results.append(node)
@@ -277,6 +293,7 @@ def build_statement_tree(
                 parent_block_type="function_body",
                 field_name=None,
                 source_line_offset=source_offset,
+                parse_status=parse_status,
                 children=decorated_children,
             )
         ]

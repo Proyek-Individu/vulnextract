@@ -20,7 +20,7 @@ Setiap baris output memiliki satu `origin` yang menyatakan sisi kode sumbernya. 
 | `origin` | Sumber statement | `label` | `vulnerability_type` |
 |---|---|---:|---|
 | `vulnerable` | `vulnerable_code` | `0` | `none` |
-| `vulnerable` | `vulnerable_code` | `1` | Jenis kerentanan asli dari CSV input; `unknown` bila nilainya kosong |
+| `vulnerable` | `vulnerable_code` | `1` | Jenis kerentanan asli/CWE terpetakan; CWE numerik tak terpetakan dipertahankan sebagai `CWE-nnn`; `unknown` bila sumber tidak memberi CWE/jenis |
 | `fixed` | `fixed_code` | `0` | `none` |
 | `unchanged` | Kode vulnerable dan fixed identik | `0` | `none` |
 
@@ -32,7 +32,7 @@ Label akhir ditentukan pipeline setelah diff atau aturan sink-aware selesai. Jen
 
 ### `statement_id`
 **Definisi:** ID unik per baris/statement.
-**Cara ekstraksi:** Gabungkan `repo:file_path:function_name:line_start-line_end` atau gunakan counter increment per file. Harus deterministik supaya bisa ditelusuri balik ke source.
+**Cara ekstraksi:** Awali dengan `cve_id`, delapan karakter awal commit hash (atau `nohash00` jika tidak tersedia), dan namespace dataset SHA-256; lanjutkan dengan repo, file, fungsi, indeks baris input, origin, rentang baris, dan counter AST. Ini mencegah benturan lintas dataset/chunk yang indeks barisnya berulang dan tetap deterministik untuk input serta identitas dataset yang sama.
 **Kenapa penting:** Tanpa ini, hasil feature selection atau anomaly detection tidak bisa ditelusuri balik ke lokasi kode aslinya — krusial untuk validasi manual temuan.
 
 ### `parent_statement_id`
@@ -135,6 +135,10 @@ Kategori ini yang paling langsung berkaitan dengan vulnerability class tertentu 
 **Cara ekstraksi:** Kamus per bahasa — Go: `os.Open`, `os.Remove`, `ioutil`/`os.ReadFile`; Python: `open()`, `os.remove`, `shutil`; JS/Node: `fs.readFile`, `fs.unlink`; PHP: `fopen`, `file_get_contents`, `unlink`, `include`/`require` (perlu flag terpisah karena include/require juga sink code execution).
 **Kenapa penting:** Sink untuk **path traversal (CWE-22)** kalau path-nya berasal dari input yang tidak divalidasi (mis. `os.remove(userInput)` pada contoh yang Anda beri sebelumnya adalah kandidat relevan di sini).
 
+### `is_dynamic_include`
+**Definisi:** Statement PHP memuat kode dari path yang memakai variabel melalui `include`/`require` dan variannya. Ini terpisah dari `is_dynamic_eval`.
+**Cara ekstraksi:** Kenali node PHP `include_expression`, `include_once_expression`, `require_expression`, atau `require_once_expression`; semua ditandai `is_file_io`, sedangkan `is_dynamic_include` hanya true jika argumennya mengandung variabel. Include path string literal bukan include dinamis.
+
 ### `is_network_call`
 **Definisi:** Statement melakukan request jaringan keluar (outbound).
 **Cara ekstraksi:** Kamus per bahasa — Go: `net/http` client calls; Python: `requests.get/post`, `urllib`; JS: `fetch`, `axios`, `http.request`; PHP: `curl_exec`, `file_get_contents` dengan URL.
@@ -157,7 +161,7 @@ Kategori ini yang paling langsung berkaitan dengan vulnerability class tertentu 
 
 ### `uses_only_literals`
 **Definisi:** Apakah argumen ke call/ekspresi di statement ini seluruhnya berupa literal konstan (string/angka tetap), tanpa variabel sama sekali.
-**Cara ekstraksi:** `true` kalau `num_variables_used == 0` untuk statement yang mengandung call/ekspresi (bukan statement kosong seperti `pass`).
+**Cara ekstraksi:** `true` jika `num_variables_used == 0` dan node membawa ekspresi/call/literal pada `call_expr`, `expr_stmt`, `assign`, `return`, `echo`, `if`, `for`, atau `while`. Statement tanpa ekspresi seperti `break`, `import`, atau bare `return` selalu false. Ini bukan ekuivalen global dari `num_variables_used == 0`.
 **Kenapa penting:** Sink dengan `uses_only_literals=true` praktis tidak mungkin rawan injection karena tidak ada input eksternal yang masuk ke sana — kolom ini berguna sebagai filter cepat untuk **mengecualikan** kandidat vulnerable, mengurangi ruang pencarian sebelum analisis lebih lanjut.
 
 ---
@@ -201,9 +205,9 @@ Kategori ini butuh informasi dari rantai `parent_statement_id`, bukan hanya stat
 **Kenapa penting:** Proxy ukuran blok — blok yang sangat besar (banyak statement digabung dalam satu try/except misalnya) berkorelasi dengan kompleksitas yang sulit diaudit.
 
 ### `cyclomatic_contribution`
-**Definisi:** Kontribusi statement ini terhadap cyclomatic complexity fungsi (if/for/while/case/catch masing-masing +1).
+**Definisi:** Kontribusi statement ini terhadap cyclomatic complexity fungsi (`if`/`for`/`while`/`switch_case`/`catch` masing-masing +1; node `switch` bernilai 0).
 **Cara ekstraksi:** 1 kalau `statement_type` termasuk kategori percabangan, 0 kalau tidak.
-Untuk Go `select`, kepala komunikasi case tidak dibuat sebagai baris tersendiri; jumlah cabangnya ditambahkan pada kontribusi baris `select`.
+Untuk Go `select`, kepala komunikasi case tidak dibuat sebagai baris tersendiri; setiap statement `switch_case` menyumbang satu.
 **Kenapa penting:** Fitur klasik di literatur vulnerability prediction (kompleksitas siklomatik function-level sering dipakai sebagai baseline feature) — di sini didekomposisi ke level statement supaya bisa diagregasi ulang ke berbagai granularitas (function, file, dst) sesuai kebutuhan analisis nanti.
 
 ---

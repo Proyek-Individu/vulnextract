@@ -41,6 +41,15 @@ _DEFAULTS: Dict[str, Any] = {
     },
     "verbose": False,
     "allow_synthetic_fallback": False,
+    "feature_file_filters": {
+        "extensions": {
+            "go": [".go"], "python": [".py", ".pyi"],
+            "javascript": [".js", ".jsx", ".mjs", ".cjs"],
+            "typescript": [".ts", ".tsx"],
+            "php": [".php", ".phtml", ".inc", ".phps"],
+        },
+        "excluded_patterns": ["*.min.js", "*.min.css", "vendor/", "node_modules/", "dist/", "third_party/"],
+    },
     # Mode "classify" (menu 3). Penjelasan tiap kunci ada di global.yaml.
     "classification": {
         "raw_input": str(PROJECT_ROOT / "data" / "input" / "cve_fix_pairs.csv"),
@@ -159,6 +168,7 @@ DEFAULT_GRANULARITY = GLOBAL["pairs"]["granularity"]
 DEFAULT_STRATEGY = GLOBAL["pairs"]["strategy"]
 DEFAULT_VERBOSE = bool(GLOBAL["verbose"])
 DEFAULT_ALLOW_SYNTHETIC_FALLBACK = bool(GLOBAL.get("allow_synthetic_fallback", False))
+DEFAULT_FEATURE_FILE_FILTERS = GLOBAL.get("feature_file_filters", _DEFAULTS["feature_file_filters"])
 
 # Mode "classify": seluruh blok `classification:` dari global.yaml (sudah
 # di-merge dengan default di atas), plus path-nya yang sudah di-resolve.

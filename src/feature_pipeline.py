@@ -16,8 +16,11 @@ ML/DL training — not just vulnerable statements:
 """
 
 from dataclasses import fields
+import hashlib
 import logging
+import re
 from pathlib import Path
+import fnmatch
 from typing import Dict, List, Optional, Tuple, Union
 
 import pandas as pd
@@ -26,6 +29,7 @@ from .config import (
     DEFAULT_ALLOW_SYNTHETIC_FALLBACK,
     DEFAULT_FEATURES_OUTPUT_FILE,
     DEFAULT_MAX_ROWS,
+    DEFAULT_FEATURE_FILE_FILTERS,
 )
 from .dataset_loader import load_dataset, normalize_dataframe
 from .features.feature_extractor import extract_features
@@ -34,6 +38,7 @@ from .features.langs import get_schema
 from .features.models import FeaturePipelineStats, StatementRecord
 from .features.tree_builder import build_statement_tree, flatten
 from .output_writer import append_statement_features
+from .feature_validation import validate_feature_frame
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +104,7 @@ class FeatureExtractionPipeline:
             allow_synthetic_fallback=self.allow_synthetic_fallback,
         )
 
-        output_df, stats = self.process_dataframe(df)
+        output_df, stats = self.process_dataframe(df, dataset_id=str(input_path))
 
         append_statement_features(output_df, canonical_output_path)
         stats.skipped_duplicate_output_rows = int(
@@ -108,7 +113,12 @@ class FeatureExtractionPipeline:
 
         return output_df, stats
 
-    def process_dataframe(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, FeaturePipelineStats]:
+    def process_dataframe(
+        self,
+        df: pd.DataFrame,
+        dataset_id: Optional[str] = None,
+    ) -> Tuple[pd.DataFrame, FeaturePipelineStats]:
+        dataset_id = dataset_id or str(df.attrs.get("dataset_id", ""))
         df = normalize_dataframe(df, allow_synthetic_fallback=self.allow_synthetic_fallback)
         skipped_advisory = int(df.attrs.get("skipped_advisory_no_commit_diff", 0))
         normalized_input_rows = len(df)
@@ -125,6 +135,43 @@ class FeatureExtractionPipeline:
 
         for index, row in df.iterrows():
             raw_lang = str(row.get("language", "") or "").strip().lower()
+            file_path = str(row.get("file", "") or "").replace("\\", "/")
+            has_source_path = bool(file_path) and not re.fullmatch(r"file_\d+\.txt", file_path, re.IGNORECASE)
+            target_languages = {"go", "python", "javascript", "typescript", "php"}
+            if raw_lang not in target_languages and raw_lang not in {"", "unknown", "none", "nan"}:
+                stats.skipped_unsupported_language += 1
+                continue
+            if has_source_path:
+                lower_path = file_path.lower()
+                patterns = DEFAULT_FEATURE_FILE_FILTERS.get("excluded_patterns", [])
+                excluded = any(
+                    (pattern.endswith("/") and pattern.lower() in lower_path)
+                    or ("*" in pattern and fnmatch.fnmatch(lower_path.rsplit("/", 1)[-1], pattern.lower()))
+                    for pattern in patterns
+                )
+                if excluded:
+                    stats.skipped_minified_vendor += 1
+                    continue
+                all_extensions = {
+                    str(ext).lower()
+                    for extensions in DEFAULT_FEATURE_FILE_FILTERS.get("extensions", {}).values()
+                    for ext in extensions
+                }
+                suffix = Path(file_path).suffix.lower()
+                if suffix not in all_extensions:
+                    stats.skipped_non_code_extensions[suffix or "<none>"] = (
+                        stats.skipped_non_code_extensions.get(suffix or "<none>", 0) + 1
+                    )
+                    continue
+                allowed = DEFAULT_FEATURE_FILE_FILTERS.get("extensions", {}).get(raw_lang)
+                if allowed is not None and suffix not in {str(ext).lower() for ext in allowed}:
+                    stats.skipped_non_code_extensions[suffix or "<none>"] = (
+                        stats.skipped_non_code_extensions.get(suffix or "<none>", 0) + 1
+                    )
+                    continue
+            if raw_lang in {"", "unknown", "none", "nan"}:
+                stats.skipped_unknown_language += 1
+                continue
             schema = get_schema(raw_lang)
             if schema is None:
                 logger.warning(f"Unsupported/out-of-scope language '{raw_lang}' at row {index}")
@@ -150,7 +197,18 @@ class FeatureExtractionPipeline:
                 "file": str(row.get("file", "") or ""),
                 "method": str(row.get("method", "") or ""),
             }
-            id_base = f"{base_meta['repo']}:{base_meta['file']}:{base_meta['method']}:{index}"
+            cve_id = base_meta["cve_id"].strip() or f"ROW-{index}"
+            commit_prefix = base_meta["commit_hash"].strip()[:8] or "nohash00"
+            row_material = "\0".join(str(row.get(col, "") or "") for col in (
+                "cve_id", "commit_hash", "language", "repo", "file", "method",
+                "vulnerable_code", "fixed_code",
+            ))
+            namespace_material = f"{dataset_id}\0{row_material}"
+            dataset_namespace = hashlib.sha256(namespace_material.encode("utf-8")).hexdigest()
+            id_base = (
+                f"{cve_id}:{commit_prefix}:{dataset_namespace}:"
+                f"{base_meta['repo']}:{base_meta['file']}:{base_meta['method']}:{index}"
+            )
             is_unchanged = has_vulnerable_code and has_fixed_code and vulnerable_code.strip() == fixed_code.strip()
 
             def build_tree(source_code, id_prefix):
@@ -209,6 +267,9 @@ class FeatureExtractionPipeline:
 
         output_df = pd.DataFrame(rows, columns=_STATEMENT_RECORD_COLUMNS) if rows else pd.DataFrame(columns=_STATEMENT_RECORD_COLUMNS)
         stats.total_output_rows = len(output_df)
+        validation_errors = validate_feature_frame(output_df)
+        if validation_errors:
+            logger.warning("Feature validation issues for dataset %s: %s", dataset_id, validation_errors)
 
         for language_name, node_counts in sorted(stats.unknown_statement_nodes.items()):
             for node_type, count in sorted(node_counts.items()):

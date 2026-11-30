@@ -45,13 +45,19 @@ class StatementRecord:
     repo_name: str = ""
     file_path: str = ""
     function_name: str = ""
+    function_name_source: str = "snippet"
     language: str = ""
+    segment_language: str = ""
+    parse_status: str = "ok"
+    line_numbering: str = "snippet"
     line_start: int = 0
     line_end: int = 0
     num_source_lines: int = 0
 
     # --- C. Teks & Lexical ---
     raw_text: str = ""
+    text_hash: str = ""
+    duplicate_group_id: str = ""
     token_count: int = 0
     char_length: int = 0
 
@@ -64,6 +70,7 @@ class StatementRecord:
     is_dynamic_eval: bool = False
     is_deserialization: bool = False
     is_file_io: bool = False
+    is_dynamic_include: bool = False
     is_network_call: bool = False
     is_output_render: bool = False
     uses_string_concat_or_format: bool = False
@@ -102,4 +109,7 @@ class FeaturePipelineStats:
     skipped_advisory_no_commit_diff: int = 0
     skipped_duplicate_input_rows: int = 0
     skipped_duplicate_output_rows: int = 0
+    skipped_non_code_extensions: Dict[str, int] = field(default_factory=dict)
+    skipped_minified_vendor: int = 0
+    skipped_unknown_language: int = 0
     unknown_statement_nodes: Dict[str, Dict[str, int]] = field(default_factory=dict)

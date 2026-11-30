@@ -1,6 +1,7 @@
 """Shared append-only writer for statement-level feature CSV output."""
 
 import csv
+from collections import Counter
 import logging
 import sys
 from pathlib import Path
@@ -70,20 +71,23 @@ def append_statement_features(
                 encoding="utf-8-sig",
                 usecols=list(_STATEMENT_DEDUPE_COLUMNS),
             )
-            seen = {
+            existing_counts = Counter(
                 tuple(row[col] for col in _STATEMENT_DEDUPE_COLUMNS)
                 for _, row in existing.iterrows()
-            }
+            )
         else:
-            seen = set()
+            existing_counts = Counter()
 
         keep_indices = []
+        batch_occurrences = Counter()
         for index, row in output_df.iterrows():
             key = tuple(_dedupe_value(row[col]) for col in _STATEMENT_DEDUPE_COLUMNS)
-            if key in seen:
+            occurrence = batch_occurrences[key]
+            batch_occurrences[key] += 1
+            if occurrence < existing_counts[key]:
                 skipped_duplicate_rows += 1
                 continue
-            seen.add(key)
+            existing_counts[key] += 1
             keep_indices.append(index)
         output_df = output_df.loc[keep_indices]
     caller_output_df.attrs["skipped_duplicate_output_rows"] = skipped_duplicate_rows

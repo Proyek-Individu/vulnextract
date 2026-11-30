@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 
 SIDE_LABEL = {"vulnerable": 1, "fixed": 0, "unchanged": 0}
 
-# statement_id = f"{repo}:{file}:{method}:{row_index}:{origin}:..." (see
+# statement_id starts with `{cve_id}:{commit_hash[:8]}:{dataset_namespace}:`
+# and keeps `:{row_index}:{origin}:` later in the prefix (see
 # FeatureExtractionPipeline.process_dataframe). The CSV row index is what
 # links a statement back to its raw row.
 _ROW_INDEX_RE = re.compile(r":(\d+):(vulnerable|fixed|unchanged):")

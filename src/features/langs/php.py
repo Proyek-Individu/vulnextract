@@ -27,6 +27,7 @@ TRANSPARENT_NODE_TYPES = frozenset({
 })
 
 STATEMENT_TYPE_MAP = {
+    "expression_statement": "expr_stmt",
     "if_statement": "if",
     "else_if_clause": "if",
     "foreach_statement": "for",
@@ -115,22 +116,39 @@ def _lhs_identifiers_of(node) -> List[object]:
 SINK_FLAGS = {
     "is_process_exec": SinkFlag(exact=frozenset({"exec", "shell_exec", "system", "passthru"})),
     "is_db_query": SinkFlag(
-        exact=frozenset({"mysqli_query"}),
+        exact=frozenset({"mysqli_query", "DB::update", "DB::insert", "DB::delete"}),
         suffix=frozenset({"->query", "->exec"}),
+        substring=frozenset({"DB::query"}),
     ),
     "is_dynamic_eval": SinkFlag(exact=frozenset({"eval", "create_function"})),
     "is_deserialization": SinkFlag(exact=frozenset({"unserialize"})),
     "is_file_io": SinkFlag(exact=frozenset({"fopen", "file_get_contents", "unlink"})),
-    "is_network_call": SinkFlag(exact=frozenset({"curl_exec", "file_get_contents"})),
+    "is_network_call": SinkFlag(exact=frozenset({"curl_exec"})),
     "is_output_render": SinkFlag(),  # "echo"/"print" aren't calls; handled via statement_type == "echo" in feature_extractor.py
 }
 STDLIB_CALL_NAMES = frozenset({
-    "array_filter", "array_map", "array_merge", "count", "curl_exec", "defined", "define", "empty", "exec", "file_exists",
-    "file_get_contents", "fopen", "htmlentities", "htmlspecialchars", "implode", "in_array", "intval",
-    "is_array", "is_null", "json_decode", "json_encode", "preg_match", "preg_match_all", "sprintf",
-    "passthru", "shell_exec", "strlen", "str_replace", "strpos", "strtolower", "substr", "system",
-    "trim", "unset", "unserialize", "var_dump",
+    "addslashes", "array_filter", "array_key_exists", "array_map", "array_merge", "array_pop",
+    "array_push", "array_shift", "array_slice", "array_unique", "array_values", "base64_decode",
+    "base64_encode", "basename", "chdir", "chmod", "class_exists", "count", "crc32", "curl_exec",
+    "date", "defined", "define", "dirname", "empty", "exec", "explode", "extension_loaded",
+    "file_exists", "file_get_contents", "file_put_contents", "filter_var", "fopen", "fread", "fwrite",
+    "get_class", "gettype", "header", "header_remove", "htmlentities", "htmlspecialchars", "implode",
+    "in_array", "intval", "is_array", "is_bool", "is_callable", "is_dir", "is_file", "is_int",
+    "is_null", "is_numeric", "is_string", "isset", "json_decode", "json_encode", "ltrim",
+    "md5", "mkdir", "mysql_real_escape_string", "number_format", "openssl_encrypt", "openssl_decrypt",
+    "ord", "parse_url", "passthru", "pathinfo", "php_uname", "preg_match", "preg_match_all",
+    "preg_replace", "print_r", "rawurldecode", "rawurlencode", "realpath", "rename", "rmdir",
+    "rtrim", "serialize", "setcookie", "session_destroy", "session_start", "shell_exec", "sprintf",
+    "strlen", "str_replace", "strpos", "strtolower", "strtoupper", "substr",
+    "system", "time", "trim", "unlink", "unset", "unserialize", "urldecode", "urlencode", "var_dump",
+    "var_export", "error_reporting", "floor", "__",
 })
+# PHP Manual 8.x: internal functions are runtime/extension dependent (the
+# documented source of truth is get_defined_functions()['internal']; see
+# php.net/manual/en/function.get-defined-functions.php). The prefixes below
+# are the explicitly requested common built-in/extension families, not a
+# claim that every matching function exists in every PHP installation.
+STDLIB_PREFIXES = frozenset({"mysqli_", "preg_", "str_", "array_", "json_", "mb_", "curl_", "file_"})
 
 # Category E sanitizer signatures, transcribed verbatim from context.md.
 SANITIZER_NAMES = SinkFlag(exact=frozenset({
@@ -168,6 +186,7 @@ SCHEMA = LanguageFeatureSchema(
     sink_flags=SINK_FLAGS,
     sanitizer_names=SANITIZER_NAMES,
     stdlib_call_names=STDLIB_CALL_NAMES,
+    stdlib_prefixes=STDLIB_PREFIXES,
     identifier_node_type="variable_name",
     concat_or_format_node_types=CONCAT_OR_FORMAT_NODE_TYPES,
     concat_operator=".",

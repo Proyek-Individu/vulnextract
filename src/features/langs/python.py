@@ -9,6 +9,8 @@ except/else/finally clauses attach with no field name (they can repeat),
 so their parent_block_type is resolved by child node type instead of field.
 """
 
+import builtins
+import sys
 from typing import List, Optional
 
 from .base import LanguageFeatureSchema, SinkFlag
@@ -28,6 +30,7 @@ TRANSPARENT_NODE_TYPES = frozenset({
 })
 
 STATEMENT_TYPE_MAP = {
+    "expression_statement": "expr_stmt",
     "if_statement": "if",
     "elif_clause": "if",
     "for_statement": "for",
@@ -130,20 +133,13 @@ SANITIZER_NAMES = SinkFlag(exact=frozenset({"shlex.quote", "bleach.clean"}))
 CONCAT_OR_FORMAT_NODE_TYPES = frozenset({"binary_expression", "binary_operator", "interpolation"})
 FORMAT_CALL_SIGNATURE = SinkFlag(suffix=frozenset({".format"}))
 
-STDLIB_PREFIXES = frozenset({
-    "os", "sys", "re", "json", "subprocess", "io", "time", "itertools",
-    "collections", "typing", "pathlib", "shutil", "urllib", "http", "socket",
-    "pickle", "logging", "functools", "hashlib", "shlex", "glob",
-})
-STDLIB_CALL_NAMES = frozenset({
-    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes", "callable",
-    "chr", "classmethod", "compile", "complex", "dict", "dir", "divmod", "enumerate",
-    "eval", "exec", "filter", "float", "format", "frozenset", "getattr", "hasattr", "hash",
-    "help", "hex", "id", "input", "int", "isinstance", "issubclass", "iter", "len", "list",
-    "map", "max", "memoryview", "min", "next", "object", "oct", "open", "ord", "pow", "print",
-    "property", "range", "repr", "reversed", "round", "set", "setattr", "slice", "sorted",
-    "staticmethod", "str", "sum", "super", "tuple", "type", "vars", "zip",
-})
+STDLIB_PREFIXES = frozenset(sys.stdlib_module_names)
+# Runtime-derived from the active Python interpreter (sys.stdlib_module_names
+# and dir(builtins)); see feature_extractor._call_target_kind for builtin use.
+STDLIB_CALL_NAMES = frozenset(
+    name for name in dir(builtins)
+    if not name.startswith("_") and callable(getattr(builtins, name))
+)
 
 
 def _refine_statement_type(node) -> Optional[str]:

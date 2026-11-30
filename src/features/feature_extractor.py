@@ -9,10 +9,14 @@ not taint tracking.
 """
 
 import ast as py_ast
+import builtins
+import hashlib
 import re
+import sys
+from pathlib import Path
 from typing import Dict, List, Optional
 
-from .langs.base import LanguageFeatureSchema, leaf_token_count
+from .langs.base import LanguageFeatureSchema, SinkFlag, leaf_token_count
 from .models import StatementRecord
 from .tree_builder import StatementNode, local_scope_nodes
 
@@ -79,6 +83,22 @@ def _imported_call_kinds(node, schema: LanguageFeatureSchema) -> Dict[str, str]:
             r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)", source
         ):
             found[local] = _stdlib_or_third_party(module, schema)
+        for bindings, module in re.findall(
+            r"\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)", source
+        ):
+            kind = _stdlib_or_third_party(module, schema)
+            for item in bindings.split(","):
+                imported_name, _, alias = item.strip().partition(":")
+                found[alias.strip() or imported_name.strip()] = kind
+        if re.search(r"\bawait\s+exec\s*\(", source):
+            found["exec"] = "stdlib"
+        for bindings, module in re.findall(
+            r"\bimport\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]", source
+        ):
+            kind = _stdlib_or_third_party(module, schema)
+            for item in bindings.split(","):
+                imported_name, _, alias = item.strip().partition(" as ")
+                found[alias.strip() or imported_name.strip()] = kind
     elif schema.language == "go":
         for alias, module in re.findall(
             r"(?m)^\s*(?:(\w+)\s+)?['\"]([^'\"]+)['\"]", source
@@ -127,14 +147,30 @@ def _call_target_kind(top_level_call_name: str, schema: LanguageFeatureSchema, a
     if top_level_call_name in defined or prefix in defined:
         return "user_defined"
     if len(parts) == 1:
-        if top_level_call_name in schema.stdlib_call_names:
+        runtime_names = set(dir(builtins)) if schema.language == "python" else set()
+        prefixed_stdlib = any(
+            top_level_call_name.lower().startswith(name.lower())
+            for name in schema.stdlib_prefixes if name.endswith("_")
+        )
+        if top_level_call_name in schema.stdlib_call_names or top_level_call_name in runtime_names or prefixed_stdlib:
             return "stdlib"
-        return "user_defined"
+        return "unknown"
     if prefix.lower() in {"self", "this", "$this"}:
+        if top_level_call_name.endswith(".execute") or top_level_call_name.endswith("->execute"):
+            return "third_party"
         return "user_defined"
-    if prefix in schema.stdlib_call_names:
+    if schema.language in {"javascript", "typescript"} and top_level_call_name.endswith((".lastIndexOf", ".indexOf", ".slice", ".substring", ".toLowerCase", ".toUpperCase")):
         return "stdlib"
-    return _stdlib_or_third_party(prefix, schema)
+    if prefix in schema.stdlib_call_names or any(
+        top_level_call_name.lower().startswith(name.lower())
+        for name in schema.stdlib_prefixes if name.endswith("_")
+    ):
+        return "stdlib"
+    if prefix.lower() in {item.lower() for item in schema.stdlib_prefixes}:
+        return "stdlib"
+    if imported:
+        return "third_party"
+    return "unknown"
 
 
 def _is_top_level_call(call, all_calls: List[object]) -> bool:
@@ -144,6 +180,40 @@ def _is_top_level_call(call, all_calls: List[object]) -> bool:
         if other.start_byte <= call.start_byte and call.end_byte <= other.end_byte:
             return False
     return True
+
+
+def _callee_without_arguments(value: str) -> str:
+    """Keep the first meaningful callee in a chain, excluding call arguments."""
+    value = value.strip()
+    match = re.search(r"([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(", value)
+    return match.group(1) if match else value
+
+
+def _javascript_child_process_call_names(ast_node) -> set[str]:
+    root = ast_node
+    while root.parent is not None:
+        root = root.parent
+    source = root.text.decode("utf-8", errors="replace")
+    names = set()
+    if re.search(r"\bawait\s+exec\s*\(", source):
+        names.add("exec")
+    for module_alias in re.findall(
+        r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*require\(\s*['\"](?:node:)?child_process['\"]\s*\)", source
+    ):
+        names.update(f"{module_alias}.{name}" for name in ("exec", "execSync", "spawn", "spawnSync", "execFile"))
+    for bindings in re.findall(
+        r"\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(\s*['\"](?:node:)?child_process['\"]\s*\)", source
+    ):
+        for item in bindings.split(","):
+            imported, _, alias = item.strip().partition(":")
+            names.add(alias.strip() or imported.strip())
+    for bindings in re.findall(
+        r"\bimport\s*\{([^}]+)\}\s*from\s*['\"](?:node:)?child_process['\"]", source
+    ):
+        for item in bindings.split(","):
+            imported, _, alias = item.strip().partition(" as ")
+            names.add(alias.strip() or imported.strip())
+    return names
 
 
 def _local_calls(node: StatementNode, schema: LanguageFeatureSchema) -> List[object]:
@@ -176,12 +246,16 @@ def _inside_error_handler(node: StatementNode, id_to_node: Dict[str, StatementNo
     return False
 
 
-def _is_error_handling_statement(node: StatementNode, id_to_node: Dict[str, StatementNode]) -> bool:
+def _is_error_handling_statement(node: StatementNode, id_to_node: Dict[str, StatementNode], schema: LanguageFeatureSchema) -> bool:
     if node.parent_statement_id is None:
         return False
     parent = id_to_node.get(node.parent_statement_id)
     if parent is None:
         return False
+    if node.parent_block_type == "if_true_branch" and parent.statement_type == "if":
+        condition = parent.ast_node.child_by_field_name("condition")
+        if condition is not None and schema.is_error_guard_condition(condition):
+            return True
     if node.parent_block_type != "exception_handler":
         return False
     # Catch/except clause rows are themselves part of the handler; their
@@ -240,6 +314,61 @@ def _walk_ast(node):
         yield from _walk_ast(child)
 
 
+def _function_context(ast_node, metadata_name: str):
+    current = ast_node
+    while current is not None:
+        if current.type in {
+            "function_definition", "function_declaration", "method_declaration",
+            "method_definition", "function_definition", "decorated_definition",
+        }:
+            name = current.child_by_field_name("name")
+            if name is not None:
+                return name.text.decode("utf-8", errors="replace"), "ast"
+        current = current.parent
+    if ast_node.parent is not None:
+        root = ast_node
+        while root.parent is not None:
+            root = root.parent
+        if root.type in {"program", "source_file", "php", "source"}:
+            return "<top_level>", "top_level"
+    if metadata_name and metadata_name in raw_function_names(ast_node):
+        return metadata_name, "metadata"
+    return "snippet", "snippet"
+
+
+def _configured_sink_flags(language: str, schema: LanguageFeatureSchema):
+    """Load additive per-language sink signatures from config/sinks/*.yaml."""
+    path = Path(__file__).resolve().parents[2] / "config" / "sinks" / f"{language}.yaml"
+    if not path.exists():
+        return schema.sink_flags
+    try:
+        import yaml
+        payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        configured = {}
+        for name, rule in (payload.get("rules") or {}).items():
+            configured[name] = SinkFlag(
+                exact=frozenset(rule.get("exact", [])),
+                suffix=frozenset(rule.get("suffix", [])),
+                substring=frozenset(rule.get("substring", [])),
+            )
+        return {**schema.sink_flags, **configured}
+    except Exception:
+        return schema.sink_flags
+
+
+def raw_function_names(ast_node):
+    root = ast_node
+    while root.parent is not None:
+        root = root.parent
+    found = set()
+    for item in _walk_ast(root):
+        if item.type in {"function_definition", "function_declaration", "method_declaration", "method_definition"}:
+            name = item.child_by_field_name("name")
+            if name is not None and item.start_byte <= ast_node.start_byte <= item.end_byte:
+                found.add(name.text.decode("utf-8", errors="replace"))
+    return found
+
+
 def extract_features(
     node: StatementNode,
     id_to_node: Dict[str, StatementNode],
@@ -250,6 +379,7 @@ def extract_features(
 ) -> StatementRecord:
     ast = node.ast_node
     raw_text = ast.text.decode("utf-8", errors="replace")
+    function_name, function_name_source = _function_context(ast, row_meta.get("method", ""))
     line_start = ast.start_point[0] + 1
     line_end = ast.end_point[0] + 1
 
@@ -261,7 +391,7 @@ def extract_features(
     top_level_call_name = ""
     if top_level_calls:
         name = schema.call_name_of(top_level_calls[0])
-        top_level_call_name = name or ""
+        top_level_call_name = _callee_without_arguments(name or "")
 
     defined = schema.lhs_identifiers_of(ast)
     defined_spans = {(d.start_byte, d.end_byte) for d in defined}
@@ -296,12 +426,20 @@ def extract_features(
         parent_block_type=node.parent_block_type,
         repo_name=row_meta.get("repo", ""),
         file_path=row_meta.get("file", ""),
-        function_name=row_meta.get("method", ""),
+        function_name=function_name,
+        function_name_source=function_name_source,
         language=language,
+        segment_language=language,
+        parse_status=node.parse_status,
+        line_numbering="snippet" if node.source_line_offset == 0 else "file",
         line_start=line_start - node.source_line_offset,
         line_end=line_end - node.source_line_offset,
         num_source_lines=line_end - line_start + 1,
         raw_text=raw_text,
+        text_hash=hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+        duplicate_group_id=hashlib.sha256(
+            "\0".join((row_meta.get("cve_id", ""), row_meta.get("commit_hash", ""), row_meta.get("file", ""), hashlib.sha256(raw_text.encode("utf-8")).hexdigest())).encode("utf-8")
+        ).hexdigest(),
         token_count=leaf_token_count(ast),
         char_length=len(raw_text),
         num_calls=len(all_calls),
@@ -311,15 +449,11 @@ def extract_features(
         num_variables_used=num_variables_used,
         guard_count=_guard_count(node, id_to_node),
         inside_error_handler=_inside_error_handler(node, id_to_node, schema),
-        is_error_handling_statement=_is_error_handling_statement(node, id_to_node),
+        is_error_handling_statement=_is_error_handling_statement(node, id_to_node, schema),
         sanitization_call_detected=_sanitization_call_detected(node, id_to_node, schema),
-        is_compound=bool(node.children) or node.statement_type in COMPOUND_STATEMENT_TYPES,
+        is_compound=node.statement_type in COMPOUND_STATEMENT_TYPES,
         num_direct_children=len(node.children),
-        cyclomatic_contribution=(
-            sum(1 for child in ast.named_children if child.type in {"communication_case", "expression_case", "type_case", "default_case"})
-            if schema.language == "go" and node.statement_type == "switch"
-            else 1 if node.statement_type in CYCLOMATIC_STATEMENT_TYPES else 0
-        ),
+        cyclomatic_contribution=1 if node.statement_type in CYCLOMATIC_STATEMENT_TYPES else 0,
         label=node.label,
         origin=origin,
     )
@@ -328,41 +462,60 @@ def extract_features(
     record.uses_only_literals = (
         num_variables_used == 0
         and node.statement_type not in TRIVIAL_STATEMENT_TYPES
+        and node.statement_type in {"call_expr", "expr_stmt", "assign", "return", "echo"}
         and (
             record.num_calls > 0
             or node.statement_type == "assign"
-            or any(
-                descendant.type in _LITERAL_NODE_TYPES
-                for descendant in local_scope_nodes(node, lambda _n: True)
-            )
+            or any(descendant.type in _LITERAL_NODE_TYPES for descendant in local_scope_nodes(node, lambda _n: True))
         )
     )
 
-    for flag_name, flag in schema.sink_flags.items():
-        if any(flag.matches(name) for name in call_names):
+    for flag_name, flag in _configured_sink_flags(language, schema).items():
+        if node.parse_status == "ok" and any(flag.matches(name) for name in call_names):
             setattr(record, flag_name, True)
+    if node.parse_status == "ok" and schema.language in {"javascript", "typescript"}:
+        child_process_names = _javascript_child_process_call_names(ast)
+        if any(name in child_process_names for name in call_names):
+            record.is_process_exec = True
 
     # is_output_render special cases that aren't call-shaped (PHP echo,
     # JS `el.innerHTML =`) — see langs/*.py's SINK_FLAGS/output_render_text_patterns comments.
-    if node.statement_type == "echo":
+    if node.parse_status == "ok" and node.statement_type == "echo":
         record.is_output_render = not any(
             name.rsplit("->", 1)[-1].rsplit("::", 1)[-1] in {"htmlspecialchars", "htmlentities"}
             for name in call_names
         )
-    if any(pattern in raw_text for pattern in schema.output_render_text_patterns):
+    if node.parse_status == "ok" and any(pattern in raw_text for pattern in schema.output_render_text_patterns):
         record.is_output_render = not any(name == "DOMPurify.sanitize" for name in call_names)
-    if schema.language == "php":
+    if node.parse_status == "ok" and schema.language == "php":
         php_include = any(
-            descendant.type in {"include_expression", "require_expression"}
+            descendant.type in {
+                "include_expression", "include_once_expression",
+                "require_expression", "require_once_expression",
+            }
             for descendant in local_scope_nodes(node, lambda _n: True)
         )
         if php_include:
             record.is_file_io = True
-            record.is_dynamic_eval = True
+            record.is_dynamic_include = any(
+                any(item.type in {"variable_name", "superglobal_variable"} for item in _walk_ast(include_node))
+                for include_node in _walk_ast(ast)
+                if include_node.type in {
+                    "include_expression", "include_once_expression",
+                    "require_expression", "require_once_expression",
+                }
+            )
         if any(
             descendant.type == "shell_command_expression"
             for descendant in local_scope_nodes(node, lambda _n: True)
         ):
             record.is_process_exec = True
+        for call in all_calls:
+            if schema.call_name_of(call) != "file_get_contents":
+                continue
+            arguments = call.child_by_field_name("arguments")
+            first_arg = next(iter(arguments.named_children), None) if arguments is not None else None
+            if first_arg is not None and re.search(r"https?://", first_arg.text.decode("utf-8", errors="replace"), re.I):
+                record.is_network_call = True
 
     return record
