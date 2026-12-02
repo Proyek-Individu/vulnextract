@@ -13,11 +13,31 @@
 
 ---
 
+## Origin dan aturan `vulnerability_type`
+
+Setiap baris output memiliki satu `origin` yang menyatakan sisi kode sumbernya. Nilai `vulnerability_type` mengikuti label final per statement:
+
+| `origin` | Sumber statement | `label` | `vulnerability_type` |
+|---|---|---:|---|
+| `vulnerable` | `vulnerable_code` | `0` | `none` |
+| `vulnerable` | `vulnerable_code` | `1` | Jenis kerentanan asli/CWE terpetakan; CWE numerik tak terpetakan dipertahankan sebagai `CWE-nnn`; `unknown` bila sumber tidak memberi CWE/jenis |
+| `fixed` | `fixed_code` | `0` | `none` |
+| `unchanged` | Kode vulnerable dan fixed identik | `0` | `none` |
+
+Label akhir ditentukan pipeline setelah diff atau aturan sink-aware selesai. Jenis kerentanan disesuaikan sesudahnya, sebelum record ditulis.
+
+---
+
 ## A. Identitas & Relasi Struktural
+
+### `vulnerability_type`
+**Definisi:** Jenis kerentanan dari CSV input untuk statement yang berubah (`label = 1`); bernilai `none` untuk statement yang tidak berubah (`label = 0`).
+**Cara ekstraksi:** Ditetapkan setelah label vulnerable/fixed final. Jika `label = 1` tetapi nilai input kosong atau NaN, isi `unknown` agar tidak tertukar dengan statement berlabel 0.
+**Kenapa penting:** Menyimpan kelas kerentanan hanya pada statement yang berubah, sekaligus memberi nilai eksplisit (`none`) untuk statement yang tidak berubah.
 
 ### `statement_id`
 **Definisi:** ID unik per baris/statement.
-**Cara ekstraksi:** Gabungkan `repo:file_path:function_name:line_start-line_end` atau gunakan counter increment per file. Harus deterministik supaya bisa ditelusuri balik ke source.
+**Cara ekstraksi:** Awali dengan `cve_id`, delapan karakter awal commit hash (atau `nohash00` jika tidak tersedia), dan namespace dataset SHA-256; lanjutkan dengan repo, file, fungsi, indeks baris input, origin, rentang baris, dan counter AST. Ini mencegah benturan lintas dataset/chunk yang indeks barisnya berulang dan tetap deterministik untuk input serta identitas dataset yang sama.
 **Kenapa penting:** Tanpa ini, hasil feature selection atau anomaly detection tidak bisa ditelusuri balik ke lokasi kode aslinya — krusial untuk validasi manual temuan.
 
 ### `parent_statement_id`
@@ -31,7 +51,7 @@
 **Kenapa penting:** Statement yang sangat dalam nesting-nya sering berkorelasi dengan kompleksitas kontrol alur — salah satu proxy kompleksitas yang dipakai di literatur vulnerability prediction (kompleksitas tinggi → lebih sulit diaudit manual → riskan menyembunyikan bug).
 
 ### `statement_type`
-**Definisi:** Kategori umum lintas bahasa: `assign`, `call_expr`, `if`, `for`, `while`, `try_catch`, `return`, `import`, `function_def`, `throw_raise`, `switch_case`, dst.
+**Definisi:** Kategori umum lintas bahasa: `assign`, `call_expr`, `if`, `for`, `while`, `try_catch`, `catch`, `return`, `import`, `function_def`, `throw_raise`, `switch_case`, dst. Pemetaan tambahan yang digunakan: PHP `global_decl` dan `unset`, Go `receive` (hanya untuk receive statement yang berdiri sendiri; kepala komunikasi `select case <-x:` bukan baris), serta Python `decorated_def`. Case switch dan setiap handler catch menjadi baris `switch_case` dan `catch`; kontribusi cyclomatic masing-masing satu. `future_import_statement` Python dipetakan ke `import`; rentang dan teks `decorated_def` mencakup decorator.
 **Cara ekstraksi:** Petakan node type dari parser masing-masing bahasa ke taksonomi umum ini (tabel mapping manual — lihat catatan di atas).
 **Kenapa penting:** Ini kolom pengelompokan paling dasar. Tanpa ini, tidak mungkin membandingkan pola antar bahasa atau memfilter statement per kategori sebelum analisis lanjutan.
 
@@ -92,6 +112,7 @@ Kategori ini yang paling langsung berkaitan dengan vulnerability class tertentu 
 ### `call_target_kind`
 **Definisi:** Kategori asal `top_level_call_name` — salah satu dari: `stdlib`, `third_party`, `user_defined`, `none`.
 **Cara ekstraksi:** Cocokkan nama fungsi terhadap daftar modul standar bahasa (mis. `os`, `net/http` untuk Go; builtin dan modul standar Python) vs import third-party vs fungsi yang didefinisikan sendiri di repo (bisa dicek dari daftar `function_def` yang sudah diekstrak sebelumnya dari repo yang sama).
+**Batas implementasi:** Klasifikasi saat ini best-effort dari import/alias dan definisi fungsi yang terlihat pada sumber yang sedang diparse, ditambah daftar prefix modul standar dan builtin per bahasa. Ini belum melakukan indeks fungsi lintas repo; nama package yang tidak dikenal dianggap third-party.
 **Kenapa penting:** Panggilan ke fungsi standar library punya profil risiko yang lebih dikenal/terdokumentasi dibanding panggilan ke fungsi custom internal repo (yang perilakunya tidak diketahui tanpa menelusuri definisinya) — kategori ini membantu memisahkan dua populasi risiko yang berbeda tanpa perlu deep-tracing setiap kali.
 
 ### `is_process_exec`
@@ -119,6 +140,10 @@ Kategori ini yang paling langsung berkaitan dengan vulnerability class tertentu 
 **Cara ekstraksi:** Kamus per bahasa — Go: `os.Open`, `os.Remove`, `ioutil`/`os.ReadFile`; Python: `open()`, `os.remove`, `shutil`; JS/Node: `fs.readFile`, `fs.unlink`; PHP: `fopen`, `file_get_contents`, `unlink`, `include`/`require` (perlu flag terpisah karena include/require juga sink code execution).
 **Kenapa penting:** Sink untuk **path traversal (CWE-22)** kalau path-nya berasal dari input yang tidak divalidasi (mis. `os.remove(userInput)` pada contoh yang Anda beri sebelumnya adalah kandidat relevan di sini).
 
+### `is_dynamic_include`
+**Definisi:** Statement PHP memuat kode dari path yang memakai variabel melalui `include`/`require` dan variannya. Ini terpisah dari `is_dynamic_eval`.
+**Cara ekstraksi:** Kenali node PHP `include_expression`, `include_once_expression`, `require_expression`, atau `require_once_expression`; semua ditandai `is_file_io`, sedangkan `is_dynamic_include` hanya true jika argumennya mengandung variabel. Include path string literal bukan include dinamis.
+
 ### `is_network_call`
 **Definisi:** Statement melakukan request jaringan keluar (outbound).
 **Cara ekstraksi:** Kamus per bahasa — Go: `net/http` client calls; Python: `requests.get/post`, `urllib`; JS: `fetch`, `axios`, `http.request`; PHP: `curl_exec`, `file_get_contents` dengan URL.
@@ -131,7 +156,7 @@ Kategori ini yang paling langsung berkaitan dengan vulnerability class tertentu 
 
 ### `uses_string_concat_or_format`
 **Definisi:** Statement membangun string lewat concatenation atau formatting (bukan parameter binding).
-**Cara ekstraksi:** Deteksi operator `+` pada string, `fmt.Sprintf`, f-string/`.format()`/`%` (Python), template literal `${}` (JS), string interpolation PHP (`"$var"` atau `.`).
+**Cara ekstraksi:** Deteksi operator concatenation bahasa, `fmt.Sprintf`, f-string/`.format()`/`%` (Python), template literal `${}` (JS), string interpolation PHP (`"$var"` atau `.`). Operator `+` yang tipe operandnya tak bisa diketahui dari syntax tree diperlakukan sebagai heuristik.
 **Kenapa penting:** Fitur pembeda paling penting antara query/command yang **parameterized (aman)** vs **dibangun manual (rawan injection)**. Kombinasi `is_db_query=true` + `uses_string_concat_or_format=true` adalah salah satu sinyal terkuat untuk SQL injection.
 
 ### `num_variables_defined`, `num_variables_used`
@@ -141,7 +166,7 @@ Kategori ini yang paling langsung berkaitan dengan vulnerability class tertentu 
 
 ### `uses_only_literals`
 **Definisi:** Apakah argumen ke call/ekspresi di statement ini seluruhnya berupa literal konstan (string/angka tetap), tanpa variabel sama sekali.
-**Cara ekstraksi:** `true` kalau `num_variables_used == 0` untuk statement yang mengandung call/ekspresi (bukan statement kosong seperti `pass`).
+**Cara ekstraksi:** `true` jika `num_variables_used == 0` dan node membawa ekspresi/call/literal pada `call_expr`, `expr_stmt`, `assign`, `return`, `echo`, `if`, `for`, atau `while`. Statement tanpa ekspresi seperti `break`, `import`, atau bare `return` selalu false. Ini bukan ekuivalen global dari `num_variables_used == 0`.
 **Kenapa penting:** Sink dengan `uses_only_literals=true` praktis tidak mungkin rawan injection karena tidak ada input eksternal yang masuk ke sana — kolom ini berguna sebagai filter cepat untuk **mengecualikan** kandidat vulnerable, mengurangi ruang pencarian sebelum analisis lebih lanjut.
 
 ---
@@ -161,13 +186,13 @@ Kategori ini butuh informasi dari rantai `parent_statement_id`, bukan hanya stat
 **Kenapa penting:** Statement di dalam error handler (seperti contoh `except` Anda sebelumnya) sering berkaitan dengan pola **error handling yang tidak aman** (CWE-755 improper handling) — misalnya cleanup yang menghapus file tanpa validasi ulang, atau informasi error yang di-expose ke output (`is_output_render` di dalam error handler adalah kombinasi mencurigakan).
 
 ### `is_error_handling_statement`
-**Definisi:** Statement ini sendiri adalah bagian dari body except/catch (bukan sekadar berada di dalamnya secara nested lebih dalam).
-**Cara ekstraksi:** Cek apakah `parent_statement_id` langsung bertipe `try_catch`/exception handler.
+**Definisi:** Statement ini sendiri adalah bagian dari body except/catch (bukan sekadar berada di dalamnya secara nested lebih dalam); baris clause `catch`/`except` juga ditandai sebagai bagian handler.
+**Cara ekstraksi:** Cek `parent_block_type` bernilai `exception_handler` dan parent langsung bertipe `catch` atau `try_catch` untuk baris clause itu sendiri.
 **Kenapa penting:** Membedakan statement langsung di body catch vs statement yang nested lebih dalam lagi di dalamnya — granularitas tambahan untuk analisis pola error handling.
 
 ### `sanitization_call_detected`
 **Definisi:** Apakah ada pemanggilan fungsi sanitasi/escaping yang dikenal di rantai sebelum sink.
-**Cara ekstraksi:** Kamus fungsi sanitasi per bahasa — PHP: `htmlspecialchars`, `filter_var`, `mysqli_real_escape_string`; JS: `DOMPurify.sanitize`, `encodeURIComponent`; Python: `shlex.quote`, `bleach.clean`; Go: `html/template` auto-escape (implisit, sulit dideteksi eksplisit — catat sebagai limitasi).
+**Cara ekstraksi:** Kamus fungsi sanitasi per bahasa — PHP: `htmlspecialchars`, `filter_var`, `mysqli_real_escape_string`; JS: `DOMPurify.sanitize`, `encodeURIComponent`; Python: `shlex.quote`, `bleach.clean`; Go: `html.EscapeString`, `template.HTMLEscapeString`, `template.JSEscapeString`. Fungsi escaping Go tersebut berlaku untuk konteks output yang berbeda; pencocokan nama saja tidak membuktikan bahwa escaping sesuai konteks sink atau diterapkan pada nilai yang sama.
 **Kenapa penting:** Ini upaya awal mendekati taint tracking tanpa membangun full data-flow graph. **Perlu diwaspadai:** ini heuristik lemah — keberadaan pemanggilan fungsi sanitasi di rantai ancestor tidak menjamin fungsi itu benar-benar diterapkan ke variabel yang relevan. Anggap ini sinyal kasar, bukan bukti valid.
 
 ---
@@ -185,8 +210,9 @@ Kategori ini butuh informasi dari rantai `parent_statement_id`, bukan hanya stat
 **Kenapa penting:** Proxy ukuran blok — blok yang sangat besar (banyak statement digabung dalam satu try/except misalnya) berkorelasi dengan kompleksitas yang sulit diaudit.
 
 ### `cyclomatic_contribution`
-**Definisi:** Kontribusi statement ini terhadap cyclomatic complexity fungsi (if/for/while/case/catch masing-masing +1).
+**Definisi:** Kontribusi statement ini terhadap cyclomatic complexity fungsi (`if`/`for`/`while`/`switch_case`/`catch` masing-masing +1; node `switch` bernilai 0).
 **Cara ekstraksi:** 1 kalau `statement_type` termasuk kategori percabangan, 0 kalau tidak.
+Untuk Go `select`, kepala komunikasi case tidak dibuat sebagai baris tersendiri; setiap statement `switch_case` menyumbang satu.
 **Kenapa penting:** Fitur klasik di literatur vulnerability prediction (kompleksitas siklomatik function-level sering dipakai sebagai baseline feature) — di sini didekomposisi ke level statement supaya bisa diagregasi ulang ke berbagai granularitas (function, file, dst) sesuai kebutuhan analisis nanti.
 
 ---

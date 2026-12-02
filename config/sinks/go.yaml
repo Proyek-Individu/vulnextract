@@ -1,0 +1,7 @@
+language: go
+rules:
+  is_process_exec: {cwe: CWE-78, exact: [exec.Command, exec.CommandContext]}
+  is_db_query: {cwe: CWE-89, suffix: [.Query, .Exec, .QueryRow, .Raw]}
+  is_deserialization: {cwe: CWE-502, exact: [json.Unmarshal], substring: [gob.]}
+  is_file_io: {cwe: CWE-22, exact: [os.Open, os.Remove, os.ReadFile], substring: [ioutil.]}
+  is_network_call: {cwe: CWE-918, exact: [http.Get, http.Post, http.NewRequest]}

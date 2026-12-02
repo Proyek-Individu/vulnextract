@@ -1,7 +1,6 @@
 # vulnextract
 
-Pipeline untuk mengubah dataset pasangan kode CVE (vulnerable vs fixed) menjadi dataset tabular (CSV), sebagai bahan riset deteksi kerentanan perangkat lunak. Mendukung Go, Python, JavaScript, TypeScript, PHP, Java, Rust, dan C — parsing per bahasa menggunakan [tree-sitter](https://tree-sitter.github.io/tree-sitter/).
-
+Tool untuk mengekstrak fitur pada tingkat statement dari dataset kerentanan kode dan menyimpannya sebagai CSV untuk riset deteksi kerentanan.
 ## Prasyarat
 
 - Python 3.10+
@@ -17,16 +16,13 @@ python -m venv .venv
 
 Aktifkan virtual environment:
 
-```bash
-# Windows (PowerShell)
+```powershell
 .venv\Scripts\Activate.ps1
-
-# Windows (cmd)
-.venv\Scripts\activate.bat
-
-# Linux / macOS
-source .venv/bin/activate
 ```
+## Dataset yang didukung 
+1. https://www.kaggle.com/datasets/ziya07/code-vulnerabilities-dataset
+2. https://www.kaggle.com/datasets/hasaber8/cve-fix-pairs
+3. https://huggingface.co/datasets/hitoshura25/cvefixes/viewer/default/train?row=9
 
 Install dependency:
 
@@ -34,249 +30,138 @@ Install dependency:
 pip install -r requirements.txt
 ```
 
-Siapkan file secret (opsional — belum ada yang benar-benar dipakai kode saat ini, tapi infrastrukturnya sudah disiapkan untuk pengembangan selanjutnya):
+## Menjalankan ekstraksi features
 
-```bash
-# Windows
-copy .env.example .env
-
-# Linux / macOS
-cp .env.example .env
-```
-
-Itu saja — **tidak perlu mengedit kode apa pun** untuk mulai pakai. Path input/output dan opsi lain sudah disetel lewat [global.yaml](global.yaml) (lihat bagian [Konfigurasi](#konfigurasi) di bawah).
-
-## Menjalankan
+Menu interaktif:
 
 ```bash
 python src/main.py
 ```
 
-Akan muncul menu:
+Menu hanya menyediakan ekstraksi statement features dan keluar.
 
-```
-================================================
- vulnextract - CVE Extraction Pipeline
-================================================
-  1. Ekstraksi pairs (vulnerable/fixed text pairs)
-  2. Ekstraksi features (statement-level, untuk ML)
-  3. Klasifikasi vulnerability (ML + XAI, mentah vs split)
-  0. Keluar
-Pilih menu [1]:
-```
-
-Pilih mode, lalu untuk tiap pertanyaan berikutnya (input file, output file, dst.) tinggal tekan **Enter** untuk pakai nilai default dari `global.yaml`, atau ketik nilai lain kalau mau override khusus untuk sekali jalan itu saja. Setelah proses selesai, ditanya mau kembali ke menu atau keluar.
-
-Menu **"3. Klasifikasi vulnerability"** melatih model ML yang diatur di `global.yaml` (default: Random Forest) dan membandingkan performa klasifikasi dari **data mentah** vs **data hasil split** mode `features`, lengkap dengan XAI — lihat [Klasifikasi & XAI](#klasifikasi--xai-menu-3).
-
-### Kalau butuh dijalankan tanpa menu (scripting/CI)
-
-Beri argumen CLI apa saja dan menu interaktif otomatis dilewati:
+CLI:
 
 ```bash
 python src/main.py -m features
-python src/main.py -m pairs -g method -s strict
-python src/main.py -m features -i data/input/my_dataset.csv -o data/output/my_result.csv -v
-python src/main.py -m classify
-python src/main.py -m classify --models random_forest,logistic_regression --cv-folds 5 --formats xlsx
+python src/main.py -m features -i data/input/code_vulnerabilities.csv
+python src/main.py -m features -i data/input/CVEFixes.csv --max-rows 5000
+python src/main.py -m features -i "data/input/Security Vulnerabilities.csv"
+python src/main.py -m features -i "data/input/Security Vulnerabilities.csv" --allow-synthetic
 ```
 
-| Opsi | Deskripsi | Default (dari global.yaml) |
+Opsi yang tersedia:
+
+| Opsi | Deskripsi | Default |
 |---|---|---|
-| `-i`, `--input` | Path atau URL file CSV input (mode `classify`: data mentah) | `input_file` / `classification.raw_input` |
-| `-o`, `--output` | Path file CSV output (mode `classify`: **folder** output) | `output.pairs` / `output.features` / `classification.output_dir` sesuai `--mode` |
-| `-m`, `--mode` | `pairs`, `features`, atau `classify` | `pairs` |
-| `-g`, `--granularity` | `statement` atau `method` (hanya mode `pairs`) | `pairs.granularity` |
-| `-s`, `--strategy` | Strategi pairing: `aligned` atau `strict` (hanya mode `pairs`) | `pairs.strategy` |
-| `-v`, `--verbose` | Aktifkan log debug | `verbose` |
-| `--split-input` | Data split / hasil mode `features` (hanya `classify`) | `classification.split_input` |
-| `--models` | Daftar model dipisah koma (hanya `classify`) | `classification.models` |
-| `--test-size` | Porsi data test, `0.2` atau `20%` (hanya `classify`) | `classification.split.test_size` |
-| `--cv-folds` | Jumlah fold k-fold, `0` = holdout sekali (hanya `classify`) | `classification.split.cv_folds` |
-| `--formats` | `xlsx`, `csv`, atau `xlsx,csv` (hanya `classify`) | `classification.output_formats` |
-| `--no-xai` | Lewati XAI (hanya `classify`) | `classification.xai.enabled` |
+| `-i`, `--input` | Path atau URL file input | `input_file` di `global.yaml` |
+| `-m`, `--mode` | Mode ekstraksi (satu-satunya nilai: `features`) | `features` |
+| `--max-rows` | Batas baris input (`0` = tanpa batas) | `max_rows` di `global.yaml` |
+| `--allow-synthetic` | Aktifkan fallback kode AST sintetis untuk advisory tanpa diff commit | `allow_synthetic_fallback` di `global.yaml` (default `false`) |
+| `-v`, `--verbose` | Aktifkan log debug | `verbose` di `global.yaml` |
+
+Mode `features` selalu menambahkan hasil ke `data/output/output_statement_features.csv`; CLI tidak menerima opsi output per dataset. Writer menyamakan urutan kolom berdasarkan nama, tidak menulis header berulang, dan menolak schema yang berbeda sebelum mengubah arsip.
+
+## Format input
+
+Pipeline menggunakan adapter/normalizer di [src/dataset_loader.py](src/dataset_loader.py) untuk mendukung beberapa bentuk dataset:
+
+1. **Dataset berpasangan** seperti `data/input/cve_fix_pairs.csv` dan HuggingFace CVEFixes dengan `vulnerable_code` dan `fixed_code` atau aliasnya. Adapter CVEFixes mengenali `repo_url`, `file_paths`, `hash`, `cwe_id`, dan `cwe_name`. Bila `diff_with_context` tersedia, perubahan dipecah per file; jika tidak, daftar path disimpan sebagai satu nilai skalar dipisah `;`.
+2. **Dataset snippet tunggal** seperti `Code Snippet`, `Vulnerability Type`, `Location`, dan `Preprocessed Tokens`.
+3. **Dataset berlabel safety** seperti `code`, `language`, dan `safety` (`vulnerable` / `safe`).
+4. **Dataset advisory/link GitHub** dengan kolom seperti `Title`, `Date`, `Severity`, `Summary`, dan `Link`.
+
+Mode feature extraction memproses Go, Python, JavaScript, TypeScript, dan PHP. Bahasa lain dilewati.
+
+`vulnerability_type` memetakan CWE melalui tabel bersama; CWE numerik yang belum ada di tabel tetap ditulis `CWE-nnn`. `statement_id` diawali CVE, delapan karakter hash commit (atau `nohash00`), dan fingerprint namespace dataset agar indeks baris yang berulang tidak menyebabkan benturan ID lintas sumber.
+
+## Output
+
+File `output_statement_features.csv` saat ini memiliki **49 kolom skalar**. Satu baris merepresentasikan satu node statement yang berhasil diekstrak; statement compound dan child-nya ditautkan melalui `parent_statement_id`. Kolom turunan yang bersifat boolean ditulis `True`/`False`; kolom relasi yang tidak punya parent dan statement tanpa call diserialisasi sebagai string kosong. Tidak ada array/list pada skema.
+
+### Kamus kolom output
+
+| Kelompok | Kolom | Arti dan cara baca |
+|---|---|---|
+| Traceability | `cve_id` | ID CVE/advisory dari input atau hasil normalisasi. |
+| Traceability | `vulnerability_type` | Jenis kerentanan/CWE ternormalisasi. Nilai label 0 adalah `none`; label 1 memakai jenis input, `CWE-nnn`, atau `unknown` bila sumber tidak memberi jenis. |
+| Traceability | `commit_hash` | Hash commit yang dipetakan dari kolom hash input. Tidak selalu tersedia pada sumber. |
+| Traceability | `repo` | Nama/path repository hasil normalisasi dari input. |
+| Traceability | `repo_name` | Saat ini salinan dari `repo`. |
+| Origin dan label | `origin` | Sisi sumber statement: `vulnerable`, `fixed`, atau `unchanged`. |
+| Origin dan label | `label` | Kelas biner. Pada pasangan vulnerable/fixed, label vulnerable berasal dari diff statement; sisi fixed dan unchanged bernilai 0. Labeler membandingkan struktur/teks statement, bukan ground truth eksternal. |
+| Identitas AST | `statement_id` | ID deterministik yang menggabungkan identitas CVE/hash/dataset/lokasi dan counter AST. Harus unik dalam satu output. |
+| Identitas AST | `parent_statement_id` | ID parent langsung; kosong untuk statement top-level. |
+| Identitas AST | `nesting_depth` | Kedalaman statement, top-level bernilai 0. |
+| Taksonomi AST | `statement_type` | Kategori umum hasil pemetaan node parser, misalnya `assign`, `call_expr`, `if`, `return`, `switch_case`, `catch`, `global_decl`, atau `echo`. Lihat [tabel mapping AST](docs/statement-type-mapping.md). |
+| Taksonomi AST | `parent_block_type` | Konteks blok statement, misalnya `function_body`, `if_true_branch`, `loop_body`, atau `exception_handler`. |
+| Lokasi | `file_path` | Path file yang diberikan sumber atau diekstrak dari diff. Pada sumber yang hanya memberi potongan, path tidak menjamin kode berasal dari file utuh. |
+| Lokasi | `function_name` | Nama fungsi dari ancestor AST bila parser menemukannya; untuk kode top-level memakai `<top_level>`, dan fragmen dapat memakai nama fallback. |
+| Lokasi | `function_name_source` | Asal nama: `ast`, `metadata`, `top_level`, atau `snippet`. Metadata sumber hanya bermakna bila lolos validasi terhadap fungsi pembungkus. |
+| Lokasi | `language` | Bahasa sumber/file yang dipilih loader: Go, Python, JavaScript, TypeScript, atau PHP. |
+| Lokasi | `segment_language` | Bahasa segmen yang dipakai ekstraktor. Pada implementasi sekarang nilainya disalin dari `language`; pemisahan otomatis segmen campuran belum tersedia. |
+| Kualitas ekstraksi | `parse_status` | `ok` atau `failed` menurut error pada parse tree. Jika `failed`, flag sink tidak dihitung; baris struktural yang masih dapat dibaca parser tetap dapat muncul. |
+| Kualitas ekstraksi | `line_numbering` | Penanda `file` atau `snippet`. Dataset berbasis hunk biasanya bernomor relatif terhadap potongan, bukan nomor baris asli repository. |
+| Lokasi | `line_start` | Baris awal node AST menurut source yang diparse. |
+| Lokasi | `line_end` | Baris akhir node AST menurut source yang diparse (inklusif). Untuk hunk, koordinat dapat relatif pada snippet. |
+| Ukuran statement | `num_source_lines` | `line_end - line_start + 1`. |
+| Teks | `raw_text` | Potongan teks AST untuk statement; digunakan untuk inspeksi dan turunan fitur. |
+| Teks | `text_hash` | SHA-256 dari UTF-8 `raw_text`; identik untuk teks statement yang sama. |
+| Teks | `duplicate_group_id` | Fingerprint pengelompokan berdasarkan CVE, commit, file, dan hash teks. Bukan bukti bahwa dua baris berada pada posisi AST yang sama. |
+| Ukuran teks | `token_count` | Jumlah leaf token pada node AST. |
+| Ukuran teks | `char_length` | Banyak karakter pada `raw_text`. |
+| Call | `num_calls` | Jumlah node call yang ditemukan dalam lingkup statement lokal. |
+| Call | `top_level_call_name` | Nama callee representatif paling luar; kosong bila tidak ditemukan. Ini string tunggal, bukan daftar semua call. |
+| Call | `call_target_kind` | `stdlib`, `third_party`, `user_defined`, `unknown`, atau `none`. `unknown` berarti konteks potongan tidak cukup untuk klasifikasi yakin. |
+| Sink D | `is_process_exec` | Heuristik AST untuk pemanggilan eksekusi proses/perintah OS (mis. `exec.Command`, subprocess, `child_process`, atau fungsi PHP terkait). |
+| Sink D | `is_db_query` | Heuristik AST untuk query database, termasuk pola driver/ORM yang ada pada kamus bahasa. |
+| Sink D | `is_dynamic_eval` | Heuristik untuk evaluasi/eksekusi kode dinamis seperti `eval`; berbeda dari include/require. |
+| Sink D | `is_deserialization` | Heuristik untuk pemanggilan deserializer yang dikenal. |
+| Sink D | `is_file_io` | Heuristik operasi file; PHP include/require juga ditandai di sini. |
+| Sink D | `is_dynamic_include` | PHP include/require yang argumennya mengandung variabel. Path literal tidak dianggap dinamis. |
+| Sink D | `is_network_call` | Heuristik operasi jaringan. PHP `file_get_contents` ditandai network bila argumennya tampak URL. |
+| Sink D | `is_output_render` | Heuristik output ke response/DOM, seperti echo yang belum dikenali sebagai escaped atau assignment `.innerHTML`. |
+| Sink D | `uses_string_concat_or_format` | Indikasi operator/string-formatting yang dikenali di AST lokal; bukan analisis tipe atau aliran data. |
+| Ukuran variabel | `num_variables_defined` | Jumlah identifier yang dikenali sebagai definisi/LHS oleh adapter bahasa. |
+| Ukuran variabel | `num_variables_used` | Jumlah identifier yang dikenali sebagai referensi, setelah mengecualikan definisi dan target call tertentu. |
+| Ukuran ekspresi | `uses_only_literals` | Boolean terbatas: true bila statement termasuk tipe ekspresi yang didukung, tidak memakai variabel yang terhitung, dan memiliki call/assign/literal. Bukan sinonim universal `num_variables_used == 0`; statement tanpa ekspresi serta compound diberi false. Konstanta simbolik bisa dihitung berbeda antar bahasa. |
+| Guard dan sanitasi | `guard_count` | Jumlah ancestor statement bertipe `if`; ini tidak membuktikan kondisinya melakukan validasi keamanan. |
+| Guard dan sanitasi | `inside_error_handler` | Heuristik konteks exception handler; Go juga memakai pola `if err != nil` sebagai pendekatan. |
+| Guard dan sanitasi | `is_error_handling_statement` | Menandai statement langsung dalam catch/except atau cabang error Go yang dikenali. |
+| Guard dan sanitasi | `sanitization_call_detected` | Heuristik apakah sanitizer yang dikenal muncul pada statement/ancestor; tidak menjamin sanitizer diterapkan ke nilai yang mencapai sink. |
+| Struktur | `is_compound` | True untuk tipe yang terdaftar sebagai compound di extractor, bukan semata-mata karena node kebetulan memiliki child AST. |
+| Struktur | `num_direct_children` | Jumlah baris output yang memiliki statement ini sebagai parent langsung. Parser gagal atau hunk terpotong dapat membuat body tidak lengkap. |
+| Struktur | `cyclomatic_contribution` | 1 untuk `if`, loop, `switch_case`, dan `catch`; 0 untuk node `switch` dan tipe lain. Go `select` tidak membuat baris terpisah untuk kepala komunikasi case. |
+
+Flag kategori D dan sebagian kategori E adalah **heuristik berbasis AST dan kamus**, bukan analisis taint atau bukti bahwa input pengguna mencapai sink. Kamus saat ini belum lengkap; false negative/positive masih harus diaudit per dataset sebelum fitur dipakai untuk kesimpulan atau pelatihan model. Dataset hasil ekstraksi terakhir memiliki banyak baris `parse_status=failed` dan hasil audit menemukan kandidat false negative; untuk sementara, hasil tersebut harus dianggap **ditahan untuk validasi dosen**, bukan dataset final tervalidasi.
+
+Kolom `origin` membedakan sisi sumber statement:
+
+Pemetaan statement mencakup PHP `global_decl` dan `unset`, Go `receive` untuk receive statement mandiri (kepala `select case <-x:` tetap bagian dari case, bukan baris), serta Python `decorated_def` yang menyertakan baris decorator. `future_import_statement` Python memakai tipe `import`. Node bernama tak dikenal pada posisi statement dilewati, dihitung per bahasa dan jenis node, serta dilaporkan di ringkasan akhir.
+
+Tabel AST ke `statement_type` ada di [docs/statement-type-mapping.md](docs/statement-type-mapping.md). Hasil juga membawa `function_name_source`, `segment_language`, `parse_status`, `line_numbering`, `text_hash`, dan `duplicate_group_id` untuk audit/traceability. Potongan input yang tidak menyediakan konteks file ditandai `line_numbering=snippet`.
+
+Flag PHP `is_dynamic_include` menandai `include`/`require` secara terpisah dari `is_dynamic_eval`; keduanya juga dihitung sebagai `is_file_io`.
+
+| `origin` | Sumber | Label | `vulnerability_type` |
+|---|---|---:|---|
+| `vulnerable` | `vulnerable_code` | Hasil diff/aturan labeling | `none` untuk label `0`; jenis asli input untuk label `1` (`unknown` bila kosong) |
+| `fixed` | `fixed_code` | `0` | `none` |
+| `unchanged` | Kode vulnerable dan fixed yang sama | `0` | `none` |
+
+Rincian skema fitur tersedia di [context.md](context.md).
+
+Kolom `call_target_kind` dan deteksi concatenation adalah heuristik syntax-level: import/alias serta fungsi yang didefinisikan di sumber yang sedang diparse dipakai bila terlihat, tanpa indeks simbol lintas repo atau analisis tipe. `cyclomatic_contribution` bernilai 1 untuk `if`, loop, `switch_case`, dan `catch`; node `switch` sendiri bernilai 0 di semua bahasa. Kepala komunikasi Go `select` tetap bagian dari case, bukan baris statement terpisah.
 
 ## Konfigurasi
 
-### `global.yaml` — pengaturan non-rahasia
-
-File ini di root repo, **aman di-commit**, isinya semua nilai yang biasanya diketik lewat argumen CLI:
-
-```yaml
-input_file: data/input/cve_fix_pairs.csv   # path lokal ATAU URL http(s)
-
-output:
-  pairs: data/output/output_csv_fix_pairs.csv
-  features: data/output/output_statement_features.csv
-
-pairs:
-  granularity: statement   # statement | method
-  strategy: aligned        # aligned | strict
-
-verbose: false
-
-classification:           # mode "classify" (menu 3) — lihat bagian Klasifikasi & XAI
-  models:
-    - name: random_forest
-  split:
-    test_size: 0.2
-    cv_folds: 0
-  # ... (lengkapnya di global.yaml, tiap kunci ada komentarnya)
-```
-
-Ubah nilainya kapan pun — menu interaktif dan argumen CLI sama-sama membaca default dari sini ([src/config.py](src/config.py)). Kalau `global.yaml` dihapus/rusak, pipeline tetap jalan dengan default bawaan di `src/config.py`.
-
-### `.env` — pengaturan rahasia
-
-Beda dari `global.yaml`: file `.env` **tidak** di-commit (sudah ada di `.gitignore`). Salin dari [.env.example](.env.example) lalu isi kalau diperlukan. Saat ini belum ada kode yang membaca variabel di sini — disiapkan untuk kebutuhan ke depan (mis. token API kalau tahap deteksi vulnerability nanti memanggil layanan eksternal).
-
-## Format data
-
-### Input
-
-CSV dengan kolom minimal berikut (lihat [data/input/cve_fix_pairs.csv](data/input/cve_fix_pairs.csv)):
-
-`cve_id, vulnerability_type, language, file, method, vulnerable_code, fixed_code, commit_hash, repo, commit_msg`
-
-Satu baris merepresentasikan satu method/fungsi (vulnerable dan fixed) dari satu commit perbaikan CVE. Nilai `language` harus salah satu dari: `go`, `python`, `javascript`, `typescript`, `php`, `java`, `rust`, `c` (case-insensitive; beberapa alias seperti `py`, `js`, `ts`, `golang`, `rs`, `cpp` juga didukung — lihat [src/extractors/__init__.py](src/extractors/__init__.py)). Mode `features` hanya memproses 5 bahasa pertama.
-
-`input_file` boleh juga diarahkan ke URL (http/https) yang menyajikan CSV langsung — pandas akan mengambilnya tanpa perlu diunduh manual dulu.
-
-### Output — mode `pairs`
-
-Satu baris output = satu pasangan teks `(vulnerable_code, fixed_code)` pada granularitas `statement` atau `method` — cocok untuk pendekatan diff/contrastive (mis. fine-tune model code-repair). Kolom sama seperti input, ditambah `granularity`.
-
-### Output — mode `features`
-
-Satu baris output = satu **statement nyata** (hierarkis — statement di dalam `if`/`for`/`try` dst dapat baris sendiri, terhubung lewat `parent_statement_id`), dengan seluruh kolom kategori A–F sesuai skema [context.md](context.md) (`statement_id`, `nesting_depth`, `statement_type`, `parent_block_type`, `line_start`/`line_end`, `raw_text`, `token_count`, `is_db_query`, `guard_count`, `is_compound`, dst.) plus kolom traceability (`cve_id`, `vulnerability_type`, `commit_hash`, `repo`) dan `label`.
-
-Setiap baris input CSV bisa menyumbang statement ke **dua kelas** (kolom `label`: 1 = vulnerable, 0 = aman), dibedakan lewat kolom `origin`:
-
-| `origin` | Sumber | `label` | `vulnerability_type` |
-|---|---|---|---|
-| `vulnerable` | `vulnerable_code`, di-diff ke `fixed_code` | 1 kalau statement itu memang berubah di fix, 0 kalau tidak | nilai asli dari CSV |
-| `fixed` | `fixed_code` dari baris yang memang berubah — ini kode hasil perbaikan | selalu 0 | dipaksa `"none"` (bukan instance vulnerability) |
-| `unchanged` | baris di mana `vulnerable_code == fixed_code` sejak awal (aman dari awal) — diekstrak sekali saja, tidak dobel dengan `vulnerable`/`fixed` | selalu 0 | dipaksa `"none"` |
-
-Ini supaya dataset tidak cuma berisi kelas vulnerable — kelas aman/negative diambil dari kode hasil perbaikan itu sendiri (bukan cuma sisa statement yang kebetulan tidak berubah di method vulnerable), ditambah baris yang memang sudah aman sejak awal kalau ada di data mentah.
-
-## Klasifikasi & XAI (menu 3)
-
-Tujuannya menjawab: *apakah aturan split statement-level (mode `features`) memang membantu klasifikasi dibanding langsung memakai data mentah?* Kedua pendekatan dilatih dengan model, konfigurasi, dan **pembagian train/test yang sama**:
-
-| `approach` | Unit sampel | Label | Fitur |
-|---|---|---|---|
-| `raw` | 1 method dari CSV mentah | `vulnerable_code` = 1, `fixed_code` = 0 | TF-IDF token kode method utuh (tanpa AST / aturan split) |
-| `split` | 1 statement dari hasil mode `features` | kolom `label` (1 = statement yang berubah di fix) | kolom terstruktur kategori A–F ([context.md](context.md)) |
-
-Hasil dievaluasi di tiga `eval_level`:
-
-- `raw | method` — skor per method dari model raw.
-- `split | statement` — skor per statement dari model split.
-- `split | method` — skor statement **diagregasi** per method (`method_aggregation: max` → method dianggap serawan statement paling rawannya). Sampel test-nya **identik** dengan `raw | method`, jadi dua kolom inilah yang dibandingkan apple-to-apple (kolom `selisih (split - raw) @method` di sheet `comparison`).
-
-Hal penting soal pembagian data:
-
-- Train/test dibagi **per grup** (default `group_by: method` = repo+file+method), bukan per baris. Versi vulnerable dan fixed dari method yang sama (teksnya hampir identik) tidak boleh terpisah ke train dan test, karena itu kebocoran data. `test_size` dihitung atas jumlah grup, jadi porsi *statement* di test bisa berbeda dari 20%.
-- `align_samples: true` mempersempit data mentah ke method yang juga ada di data split (mode `features` hanya mendukung Go/Python/JS/TS/PHP), supaya perbandingannya adil.
-- Kolom ID/lokasi dan proxy label (`origin`, `vulnerability_type`, `cve_id`, `line_start`, …) otomatis dibuang dari fitur split.
-- Data split ditautkan ke baris CSV mentah lewat index baris di dalam `statement_id`, jadi data split harus dibuat (menu 2) dari CSV mentah yang sama. Kalau file `split_input` belum ada, menu 3 menjalankan ekstraksi features dulu secara otomatis.
-- Untuk dataset kecil seperti sekarang disarankan `cv_folds: 5`. Holdout sekali dengan ~16 grup test sangat dipengaruhi keberuntungan split; dengan k-fold, laporan berisi rata-rata dan std.
-
-### Memilih model
-
-Atur di `classification.models` pada [global.yaml](global.yaml) — semua model di daftar dijalankan dan dibandingkan:
-
-```yaml
-models:
-  - name: random_forest            # alias bawaan
-    params: {n_estimators: 300, class_weight: balanced}
-  - name: logistic_regression
-  - name: xgboost                  # butuh: pip install xgboost
-    params: {scale_pos_weight: 10}
-  - label: bagging                 # kelas sklearn-compatible apa pun
-    class: sklearn.ensemble.BaggingClassifier
-    params: {n_estimators: 50}
-```
-
-Alias bawaan: `random_forest`, `extra_trees`, `decision_tree`, `gradient_boosting`, `hist_gradient_boosting`, `adaboost`, `logistic_regression`, `svm`, `linear_svm`, `knn`, `naive_bayes`, `mlp`, `xgboost`, `lightgbm`. Default hyperparameter-nya ada di [src/classification/model_registry.py](src/classification/model_registry.py), dan `params` di yaml menimpanya. Model berbasis jarak/linear (`logistic_regression`, `svm`, `linear_svm`, `knn`, `mlp`) otomatis di-standardisasi (`scale: true`). Dari menu cukup ketik nama dipisah koma; nama yang cocok dengan entri di yaml memakai `params` entri tersebut.
-
-### XAI
-
-Untuk setiap model × approach × fold:
-
-- **native importance**: `feature_importances_` (tree) atau `|coef_|` (linear).
-- **permutation importance**: penurunan skor test (`permutation_scoring`, default PR-AUC) saat satu kolom fitur diacak. Model-agnostik.
-- **SHAP** (`pip install shap`): TreeExplainer untuk model tree, LinearExplainer untuk model linear (KernelExplainer opsional via `shap_kernel_fallback: true`). Menghasilkan ranking global (`shap_mean_abs`), arah pengaruh (`shap_value_corr` > 0 = nilai fitur makin tinggi → makin vulnerable), dan **penjelasan lokal**: untuk sampel test berskor tertinggi, fitur apa saja yang mendorong prediksinya.
-
-Kalau `shap` tidak terinstall, XAI tetap jalan dengan native + permutation importance.
-
-### Output
-
-Tiap run menulis folder baru `data/output/classification/run_YYYYmmdd_HHMMSS/` berisi `classification_report.xlsx` (satu sheet per tabel) dan/atau CSV per tabel, plus `plots/*.png`:
-
-| Sheet / file | Isi |
-|---|---|
-| `README` | Penjelasan singkat tiap sheet & approach |
-| `comparison` | **Ringkasan utama**: baris = (model, metrik), kolom = raw@method, split@method (agregasi), split@statement, dan selisih split−raw |
-| `summary` | Rata-rata (& std bila k-fold) semua metrik per approach/level/model |
-| `metrics_per_fold` | Metrik tiap fold: accuracy, balanced_accuracy, precision, recall, f1, mcc, roc_auc, pr_auc, tp/fp/tn/fn |
-| `feature_importance` | XAI global per approach/model (rata-rata antar fold) |
-| `local_explanations` | XAI lokal (SHAP) per sampel test berskor tertinggi, dengan cuplikan kodenya |
-| `predictions` | Prediksi tiap sampel test (`y_true`, `y_score`, `y_pred`) + metadata untuk ditelusuri balik |
-| `dataset_info` | Jumlah sampel, positif, fitur, dan grup per fold/approach |
-| `xai_notes`, `config` | Metode XAI yang dipakai/dilewati, dan konfigurasi persis yang dipakai run tersebut |
-
-Label 1 di level statement sangat sedikit (~3%), jadi baca **PR-AUC, MCC, dan F1**. Accuracy di level statement hampir selalu tinggi hanya karena mayoritas sampelnya kelas 0.
+Path input/output, batas baris, dan logging dapat diatur di [global.yaml](global.yaml). Jika file tersebut tidak ada, nilai bawaan tersedia di [src/config.py](src/config.py).
+Mode features menyaring ekstensi per bahasa dan path minified/vendor melalui `feature_file_filters`; jumlah file yang dilewati dicetak di ringkasan.
 
 ## Menjalankan test
 
 ```bash
-python -m unittest tests.test_pipeline tests.test_features tests.test_classification -v
+python -m pytest -q
 ```
 
-## Struktur proyek
-
-```
-global.yaml                # konfigurasi non-rahasia (path input/output, default opsi)
-.env.example                # template variabel rahasia -> salin jadi .env
-src/
-  main.py                    # entry point: menu interaktif (tanpa argumen) / CLI flags (dengan argumen)
-  config.py                   # baca global.yaml + .env, expose DEFAULT_*
-  pipeline.py                  # mode "pairs": baca CSV -> extract -> pairing -> tulis CSV
-  feature_pipeline.py          # mode "features": baca CSV -> tree -> label -> extract fitur -> tulis CSV
-  classification/               # mode "classify" (menu 3): ML + XAI, data mentah vs data split
-    model_registry.py            # alias model + loader kelas sklearn-compatible dari global.yaml
-    datasets.py                  # dataset raw (method) & split (statement), pembagian per grup, matriks fitur
-    metrics.py                   # metrik evaluasi + agregasi skor statement -> method
-    explain.py                   # XAI: native, permutation, SHAP (global & lokal)
-    report.py                    # tabel perbandingan, tulis CSV/XLSX, plot
-    pipeline.py                  # orkestrasi per fold x model x approach
-  models.py                    # dataclass/enum (CodePair, PairingResult, PipelineStats)
-  extractors/                   # satu extractor tree-sitter per bahasa (dipakai kedua mode)
-  strategies/pairing.py          # strategi pairing vulnerable<->fixed (aligned/strict), mode "pairs"
-  features/
-    models.py                     # StatementRecord (baris output mode "features"), FeaturePipelineStats
-    tree_builder.py                # ekstraksi hierarkis (StatementNode) via AST
-    labeler.py                     # tree-diff rekursif utk label 0/1 per statement
-    feature_extractor.py            # StatementNode -> StatementRecord (kategori A-F)
-    langs/                           # skema per bahasa: taksonomi node, kamus sink (D) & sanitizer (E)
-tests/
-  test_pipeline.py             # unit test mode "pairs"
-  test_features.py             # unit test mode "features"
-  test_classification.py       # unit test mode "classify"
-data/
-  input/                      # dataset CVE mentah
-  output/                     # hasil ekstraksi (kedua mode)
-context.md                    # panduan skema kolom fitur mode "features"
-```
-
-## Catatan & keterbatasan yang diketahui
-
-- `extract_statements`/`tree_builder` mengambil statement dari body function/method via AST (bukan split baris kosong), sehingga hasilnya stabil walau gaya format (jumlah baris kosong) berbeda antara versi vulnerable dan fixed.
-- **Skema labeling mode `features`** hanya menandai statement yang benar-benar berubah di diff (bukan seluruh statement di method vulnerable). Konsekuensinya: CVE bertipe "missing validation" (fix-nya murni menambah statement baru, tidak mengubah statement yang sudah ada) akan menghasilkan **nol** baris `origin=vulnerable` berlabel 1 untuk method tersebut — tapi tetap menyumbang kelas aman lewat `origin=fixed`.
-- Kamus signature kategori D (sink berbahaya) dan E (sanitizer) di `features/langs/*.py` ditranskripsi langsung dari nama fungsi yang disebut di context.md — per catatan context.md sendiri, kamus ini akan selalu tidak lengkap (mis. verb query-builder ORM lain di luar `.Query`/`.Exec`/`.QueryRow` belum tercakup untuk Go).
-- `call_target_kind` (stdlib/third_party/user_defined) memakai daftar prefix kecil per bahasa sebagai pendekatan kasar — bukan resolusi import sungguhan.
-- `guard_count`/`sanitization_call_detected` adalah heuristik pendekatan taint tracking, bukan taint tracking sesungguhnya (lihat context.md).
-- `statement_id` menyertakan index baris CSV di dalam prefix-nya — beberapa baris di `data/input/cve_fix_pairs.csv` punya `(repo, file, method, commit_hash)` yang identik (termasuk duplikat literal, mis. `CVE-2026-47144`/`CVE-2026-48089`), jadi index baris dipakai sebagai pembeda supaya `statement_id` tetap unik.
-- Dataset saat ini (104 baris) belum punya baris `vulnerable_code == fixed_code` (origin `unchanged`) — penanganannya sudah diimplementasikan dan diuji ([tests/test_features.py](tests/test_features.py)), tapi baru benar-benar terpakai kalau data mentah ke depan menambahkan baris semacam itu.
+Test juga mencakup modul pipeline internal lain yang tidak diekspos sebagai mode aplikasi.

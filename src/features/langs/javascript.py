@@ -17,14 +17,15 @@ STATEMENT_NODE_TYPES = frozenset({
     "throw_statement", "return_statement", "break_statement", "continue_statement",
     "import_statement", "export_statement", "function_declaration",
     "variable_declaration", "lexical_declaration", "labeled_statement",
+    "catch_clause", "switch_case", "switch_default",
 })
 
 TRANSPARENT_NODE_TYPES = frozenset({
-    "statement_block", "else_clause", "catch_clause", "finally_clause",
-    "switch_body", "switch_case", "switch_default",
+    "statement_block", "else_clause", "finally_clause", "switch_body",
 })
 
 STATEMENT_TYPE_MAP = {
+    "expression_statement": "expr_stmt",
     "if_statement": "if",
     "for_statement": "for",
     "for_in_statement": "for",
@@ -42,6 +43,9 @@ STATEMENT_TYPE_MAP = {
     "variable_declaration": "assign",
     "lexical_declaration": "assign",
     "labeled_statement": "label",
+    "catch_clause": "catch",
+    "switch_case": "switch_case",
+    "switch_default": "switch_case",
 }
 
 BLOCK_TYPE_BY_FIELD = {
@@ -114,7 +118,29 @@ SANITIZER_NAMES = SinkFlag(exact=frozenset({"DOMPurify.sanitize", "encodeURIComp
 CONCAT_OR_FORMAT_NODE_TYPES = frozenset({"binary_expression", "template_string"})
 FORMAT_CALL_SIGNATURE = SinkFlag()  # JS has no dedicated format-call idiom distinct from template_string
 
-STDLIB_PREFIXES = frozenset({"JSON", "Math", "console", "fs", "path", "http", "https", "crypto", "util"})
+# Generated from Node.js v22.16.0 `require('module').builtinModules`; global
+# call names below are from Object.getOwnPropertyNames(globalThis) in the same
+# runtime. `require` is the CommonJS global in that runtime.
+STDLIB_PREFIXES = frozenset({
+    "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing",
+    "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable",
+    "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common", "_tls_wrap",
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http",
+    "http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process",
+    "punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys",
+    "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
+    "worker_threads", "zlib",
+})
+STDLIB_CALL_NAMES = frozenset({
+    "Array", "Boolean", "Date", "Error", "Map", "Math", "Number", "Object", "Promise", "RegExp",
+    "Set", "String", "Symbol", "WeakMap", "WeakSet", "decodeURI", "decodeURIComponent", "encodeURI",
+    "encodeURIComponent", "eval", "fetch", "isFinite", "isNaN", "parseFloat", "parseInt",
+    "setInterval", "setTimeout", "clearInterval", "clearTimeout", "queueMicrotask",
+    "require", "globalThis", "global", "Buffer", "clearImmediate", "setImmediate",
+    "URL", "URLSearchParams", "AbortController", "AbortSignal", "fetch", "structuredClone",
+    "atob", "btoa", "crypto", "performance", "navigator", "WebSocket", "WebAssembly",
+})
 
 OUTPUT_RENDER_TEXT_PATTERNS = frozenset({".innerHTML"})
 
@@ -144,6 +170,7 @@ SCHEMA = LanguageFeatureSchema(
     sink_flags=SINK_FLAGS,
     sanitizer_names=SANITIZER_NAMES,
     stdlib_prefixes=STDLIB_PREFIXES,
+    stdlib_call_names=STDLIB_CALL_NAMES,
     identifier_node_type="identifier",
     concat_or_format_node_types=CONCAT_OR_FORMAT_NODE_TYPES,
     concat_operator="+",

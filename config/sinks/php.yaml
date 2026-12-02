@@ -1,0 +1,8 @@
+language: php
+rules:
+  is_process_exec: {cwe: CWE-78, exact: [exec, shell_exec, system, passthru, proc_open, popen]}
+  is_db_query: {cwe: CWE-89, exact: [mysqli_query, DB::update, DB::insert, DB::delete, DB::query, $wpdb->query, $wpdb->get_results], suffix: [->query, ->exec, ::query, ::update, ::queryFirst]}
+  is_dynamic_eval: {cwe: CWE-94, exact: [eval, create_function]}
+  is_deserialization: {cwe: CWE-502, exact: [unserialize]}
+  is_file_io: {cwe: CWE-22, exact: [fopen, file_get_contents, file_put_contents, unlink, include, require]}
+  is_network_call: {cwe: CWE-918, exact: [curl_exec]}

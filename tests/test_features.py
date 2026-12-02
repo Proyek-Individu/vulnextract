@@ -4,9 +4,12 @@ Unit tests for the hierarchical statement-level feature pipeline
 """
 
 import unittest
+import urllib.error
+from unittest.mock import patch
 
 import pandas as pd
 
+from src.dataset_loader import normalize_dataframe
 from src.feature_pipeline import FeatureExtractionPipeline
 from src.features.feature_extractor import extract_features
 from src.features.labeler import label_statements
@@ -68,6 +71,17 @@ class TestTreeBuilder(unittest.TestCase):
         roots, _src, _schema = _tree("php", "function f() {\n    throw new Exception(\"x\");\n}")
         self.assertEqual(len(roots), 1)
         self.assertEqual(roots[0].statement_type, "throw_raise")
+
+    def test_typescript_tree_builder_and_labeler(self):
+        vulnerable = "function f(value: string) { process(value); }"
+        fixed = "function f(value: string) { processSafely(value); }"
+        roots, v_src, _schema = _tree("typescript", vulnerable)
+        fixed_roots, f_src, _schema = _tree("typescript", fixed)
+
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].statement_type, "call_expr")
+        label_statements(roots, fixed_roots, v_src, f_src)
+        self.assertEqual(roots[0].label, 1)
 
     def test_unsupported_language_has_no_schema(self):
         # java/rust/c extractors exist (src/extractors/), but context.md scopes
@@ -161,6 +175,65 @@ class TestLabeler(unittest.TestCase):
 
 
 class TestFeatureExtractor(unittest.TestCase):
+    def test_sink_and_sanitizer_flags_across_languages(self):
+        cases = [
+            ("go", "is_process_exec", 'func f() { exec.Command("sh") }'),
+            ("go", "is_db_query", 'func f() { db.Query("SELECT 1") }'),
+            ("go", "is_deserialization", "func f() { json.Unmarshal(data, &value) }"),
+            ("go", "is_file_io", 'func f() { os.Open("file.txt") }'),
+            ("go", "is_network_call", 'func f() { http.Get("https://example.com") }'),
+            ("go", "is_output_render", 'func f() { template.HTML(value) }'),
+            ("go", "sanitization_call_detected", 'func f() { html.EscapeString(value) }'),
+            ("go", "sanitization_call_detected", 'func f() { template.HTMLEscapeString(value) }'),
+            ("go", "sanitization_call_detected", 'func f() { template.JSEscapeString(value) }'),
+            ("python", "is_process_exec", "def f():\n    subprocess.run(['echo', 'ok'])\n"),
+            ("python", "is_db_query", "def f():\n    cursor.execute(query)\n"),
+            ("python", "is_dynamic_eval", "def f():\n    eval(code)\n"),
+            ("python", "is_deserialization", "def f():\n    pickle.loads(data)\n"),
+            ("python", "is_file_io", "def f():\n    open(path)\n"),
+            ("python", "is_network_call", "def f():\n    requests.get(url)\n"),
+            ("python", "is_output_render", "def f():\n    render_template_string(template)\n"),
+            ("python", "sanitization_call_detected", "def f():\n    shlex.quote(value)\n"),
+            ("javascript", "is_process_exec", 'function f() { child_process.exec("echo ok"); }'),
+            ("javascript", "is_db_query", 'function f() { db.query("SELECT 1"); }'),
+            ("javascript", "is_dynamic_eval", "function f(code) { eval(code); }"),
+            ("javascript", "is_deserialization", "function f(data) { JSON.parse(data); }"),
+            ("javascript", "is_file_io", "function f(path) { fs.readFile(path); }"),
+            ("javascript", "is_network_call", "function f(url) { fetch(url); }"),
+            ("javascript", "is_output_render", "function f(el, input) { el.innerHTML = input; }"),
+            ("javascript", "sanitization_call_detected", "function f(input) { DOMPurify.sanitize(input); }"),
+            ("typescript", "is_process_exec", 'function f() { child_process.exec("echo ok"); }'),
+            ("typescript", "is_db_query", 'function f() { db.query("SELECT 1"); }'),
+            ("typescript", "is_dynamic_eval", "function f(code: string) { eval(code); }"),
+            ("typescript", "is_deserialization", "function f(data: string) { JSON.parse(data); }"),
+            ("typescript", "is_file_io", "function f(path: string) { fs.readFile(path); }"),
+            ("typescript", "is_network_call", "function f(url: string) { fetch(url); }"),
+            ("typescript", "is_output_render", "function f(el: Element, input: string) { el.innerHTML = input; }"),
+            ("typescript", "sanitization_call_detected", "function f(input: string) { DOMPurify.sanitize(input); }"),
+            ("php", "is_process_exec", '<?php function f() { shell_exec("echo ok"); }'),
+            ("php", "is_db_query", '<?php function f($conn, $sql) { mysqli_query($conn, $sql); }'),
+            ("php", "is_dynamic_eval", "<?php function f($code) { eval($code); }"),
+            ("php", "is_deserialization", "<?php function f($data) { unserialize($data); }"),
+            ("php", "is_file_io", "<?php function f($path) { fopen($path, 'r'); }"),
+            ("php", "is_network_call", "<?php function f($url) { curl_exec($url); }"),
+            ("php", "is_output_render", "<?php function f($input) { echo $input; }"),
+            ("php", "sanitization_call_detected", "<?php function f($input) { htmlspecialchars($input); }"),
+        ]
+
+        for language, flag_name, source in cases:
+            with self.subTest(language=language, flag=flag_name, source=source):
+                roots, _src, schema = _tree(language, source)
+                assert schema is not None
+                id_to_node = {node.statement_id: node for node in flatten(roots)}
+                records = [
+                    extract_features(node, id_to_node, schema, language, {})
+                    for node in flatten(roots)
+                ]
+                self.assertTrue(
+                    any(getattr(record, flag_name) for record in records),
+                    f"{language} did not set {flag_name} for {source!r}",
+                )
+
     def test_sink_and_concat_flags_on_cve_anchor(self):
         v_roots, v_src, schema = _tree("go", """func (d validateJsonPathQuery) toSQL() (string, []interface{}) {
 \tsb.Select(fmt.Sprintf("JSON_VALUE('{}', '%s')", sqlbuilder.Escape(d.jsonPath)))
@@ -183,6 +256,90 @@ class TestFeatureExtractor(unittest.TestCase):
 
 
 class TestFeaturePipeline(unittest.TestCase):
+    def test_vulnerability_type_follows_final_label_for_each_origin(self):
+        changed = "def changed(x):\n    check(x)\n    return x\n"
+        fixed = "def changed(x):\n    check(x)\n    return x + 1\n"
+        same = "def unchanged(x):\n    return x\n"
+        blank_type_vulnerable = "def no_type(x):\n    return 1\n"
+        blank_type_fixed = "def no_type(x):\n    return 2\n"
+        df = pd.DataFrame([
+            {
+                "cve_id": "CVE-TYPE-1", "vulnerability_type": "SQL Injection",
+                "language": "python", "file": "a.py", "method": "changed",
+                "vulnerable_code": changed, "fixed_code": fixed, "commit_hash": "h1",
+            },
+            {
+                "cve_id": "CVE-TYPE-2", "vulnerability_type": "XSS",
+                "language": "python", "file": "b.py", "method": "unchanged",
+                "vulnerable_code": same, "fixed_code": same, "commit_hash": "h2",
+            },
+            {
+                "cve_id": "CVE-TYPE-3", "vulnerability_type": "",
+                "language": "python", "file": "c.py", "method": "no_type",
+                "vulnerable_code": blank_type_vulnerable, "fixed_code": blank_type_fixed,
+                "commit_hash": "h3",
+            },
+            {
+                "cve_id": "CVE-TYPE-4", "vulnerability_type": "Path Traversal",
+                "language": "python", "file": "d.py", "method": "fixed_only",
+                "vulnerable_code": "", "fixed_code": "def fixed_only():\n    return 0\n",
+                "commit_hash": "h4",
+            },
+        ])
+        output_df, _stats = FeatureExtractionPipeline().process_dataframe(df)
+        self.assertEqual(set(output_df["origin"]), {"vulnerable", "fixed", "unchanged"})
+        self.assertEqual(
+            set(map(tuple, output_df[["origin", "label"]].drop_duplicates().to_numpy())),
+            {("vulnerable", 0), ("vulnerable", 1), ("fixed", 0), ("unchanged", 0)},
+        )
+        self.assertTrue((output_df.loc[output_df["label"] == 0, "vulnerability_type"] == "none").all())
+        positive = output_df[output_df["label"] == 1]
+        self.assertTrue((positive.loc[positive["cve_id"] == "CVE-TYPE-1", "vulnerability_type"] == "SQL Injection").all())
+        self.assertTrue((positive.loc[positive["cve_id"] == "CVE-TYPE-3", "vulnerability_type"] == "unknown").all())
+
+    def test_paired_loader_preserves_each_commit_hash_alias(self):
+        aliases = (
+            "commit_hash", "hash", "sha", "commit", "commit_id", "commit_sha",
+            "fix_commit", "fixing_commit",
+        )
+        for alias in aliases:
+            with self.subTest(alias=alias):
+                df = pd.DataFrame({
+                    "cve_id": ["CVE-ALIAS"],
+                    "language": ["python"],
+                    "vulnerable_code": ["def f(x):\n    return x\n"],
+                    "fixed_code": ["def f(x):\n    return x + 1\n"],
+                    alias: ["abc123"],
+                })
+                normalized = normalize_dataframe(df)
+                self.assertEqual(normalized.loc[0, "commit_hash"], "abc123")
+                output_df, _stats = FeatureExtractionPipeline().process_dataframe(df)
+                self.assertGreater(len(output_df), 0)
+                self.assertTrue((output_df["commit_hash"] == "abc123").all())
+
+    def test_advisory_synthesis_is_disabled_by_default_and_opt_in(self):
+        advisory = pd.DataFrame({
+            "Title": ["Sample SQL injection advisory"],
+            "Summary": ["CVE-2024-12345 affects example (pypi)"],
+            "Severity": ["Moderate"],
+            "Link": ["https://github.com/advisories/GHSA-1234-abcd-efgh"],
+        })
+        with patch(
+            "src.dataset_loader.urllib.request.urlopen",
+            side_effect=urllib.error.URLError("offline"),
+        ):
+            output_df, stats = FeatureExtractionPipeline().process_dataframe(advisory)
+            self.assertEqual(stats.total_input_rows, 1)
+            self.assertEqual(stats.total_output_rows, 0)
+            self.assertEqual(stats.skipped_advisory_no_commit_diff, 1)
+
+            synthetic_df, synthetic_stats = FeatureExtractionPipeline(
+                allow_synthetic_fallback=True
+            ).process_dataframe(advisory)
+        self.assertGreater(synthetic_stats.total_output_rows, 0)
+        self.assertGreater(len(synthetic_df), 0)
+        self.assertEqual(synthetic_stats.skipped_advisory_no_commit_diff, 0)
+
     def test_process_dataframe_end_to_end(self):
         data = {
             "cve_id": ["CVE-TEST-1"],
@@ -219,7 +376,8 @@ class TestFeaturePipeline(unittest.TestCase):
         self.assertTrue((fixed_rows["label"] == 0).all())
         self.assertTrue((fixed_rows["vulnerability_type"] == "none").all())
         vuln_rows = output_df[output_df["origin"] == "vulnerable"]
-        self.assertTrue((vuln_rows["vulnerability_type"] == "SQL Injection").all())
+        self.assertTrue((vuln_rows.loc[vuln_rows["label"] == 0, "vulnerability_type"] == "none").all())
+        self.assertTrue((vuln_rows.loc[vuln_rows["label"] == 1, "vulnerability_type"] == "SQL Injection").all())
         # statement_id must not collide between the two origins for the same method.
         self.assertEqual(len(output_df["statement_id"].unique()), len(output_df))
 
@@ -285,10 +443,7 @@ class TestFeaturePipeline(unittest.TestCase):
         self.assertEqual(stats.total_from_vulnerable_side, 0)
         self.assertEqual(stats.total_from_fixed_side, 0)
 
-    def test_duplicate_rows_do_not_collide_statement_ids(self):
-        # Real input data has a handful of literal duplicate rows (same repo/
-        # file/method/commit_hash/cve_id) — statement_id must still be unique
-        # per row, not just per (repo, file, method, commit_hash).
+    def test_duplicate_input_rows_are_skipped_before_extraction(self):
         row = {
             "cve_id": "CVE-DUP",
             "vulnerability_type": "Path Traversal",
@@ -302,8 +457,9 @@ class TestFeaturePipeline(unittest.TestCase):
         }
         df = pd.DataFrame([row, row])  # two identical rows
         pipeline = FeatureExtractionPipeline()
-        output_df, _stats = pipeline.process_dataframe(df)
+        output_df, stats = pipeline.process_dataframe(df)
         self.assertEqual(len(output_df), len(output_df["statement_id"].unique()))
+        self.assertEqual(stats.skipped_duplicate_input_rows, 1)
 
     def test_unsupported_language_skipped(self):
         data = {
@@ -322,6 +478,58 @@ class TestFeaturePipeline(unittest.TestCase):
         output_df, stats = pipeline.process_dataframe(df)
         self.assertEqual(stats.skipped_unsupported_language, 1)
         self.assertEqual(stats.total_output_rows, 0)
+
+    def test_code_vulnerabilities_dataset_features(self):
+        df = pd.DataFrame({
+            "Code Snippet": [
+                "cursor.execute('SELECT * FROM users WHERE username = ' + user_input)",
+                "document.getElementById('input').innerHTML = user_input;",
+            ],
+            "Vulnerability Type": ["SQLi", "XSS"],
+            "Location": [8, 10],
+            "Preprocessed Tokens": ["[]", "[]"],
+        })
+        pipeline = FeatureExtractionPipeline()
+        output_df, stats = pipeline.process_dataframe(df)
+        self.assertEqual(stats.total_input_rows, 2)
+        self.assertEqual(stats.total_output_rows, 2)
+        self.assertEqual(stats.total_positive_labels, 2)
+        self.assertEqual(set(output_df["origin"]), {"vulnerable"})
+        self.assertTrue((output_df["label"] == 1).all())
+
+    def test_cvefixes_dataset_features(self):
+        df = pd.DataFrame({
+            "code": [
+                "def vuln(u):\n    x = 1\n    return cursor.execute('SELECT ' + u)\n",
+                "def safe(u):\n    return cursor.execute('SELECT %s', (u,))\n",
+            ],
+            "language": ["py", "py"],
+            "safety": ["vulnerable", "safe"],
+        })
+        pipeline = FeatureExtractionPipeline()
+        output_df, stats = pipeline.process_dataframe(df)
+        self.assertEqual(stats.total_input_rows, 2)
+        self.assertEqual(set(output_df["origin"]), {"vulnerable", "fixed"})
+        self.assertGreater(stats.total_positive_labels, 0)
+        self.assertGreater(stats.total_from_fixed_side, 0)
+        fixed_rows = output_df[output_df["origin"] == "fixed"]
+        self.assertTrue((fixed_rows["label"] == 0).all())
+
+    def test_security_vulnerabilities_dataset_features(self):
+        df = pd.DataFrame({
+            "Title": ["Scancode.io Reflected Cross-Site Scripting (XSS) in license endpoint"],
+            "Date": ["2023-08-15T20:04:49Z"],
+            "Severity": ["Moderate"],
+            "Summary": ["CVE-2023-40024was published\n                        forscancodeio(pip)Aug 15, 2023"],
+            "Link": ["https://github.com/advisories/GHSA-6xcx-gx7r-rccj"],
+        })
+        norm_df = normalize_dataframe(df, fetch_github=False, allow_synthetic_fallback=True)
+        pipeline = FeatureExtractionPipeline()
+        output_df, stats = pipeline.process_dataframe(norm_df)
+        self.assertEqual(stats.total_input_rows, 1)
+        self.assertGreater(stats.total_output_rows, 0)
+        self.assertGreater(stats.total_positive_labels, 0)
+        self.assertEqual(set(output_df["origin"]), {"vulnerable", "fixed"})
 
 
 if __name__ == "__main__":

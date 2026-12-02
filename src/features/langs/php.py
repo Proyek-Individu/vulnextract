@@ -17,16 +17,17 @@ STATEMENT_NODE_TYPES = frozenset({
     "expression_statement", "if_statement", "else_if_clause", "foreach_statement",
     "for_statement", "while_statement", "do_statement", "switch_statement",
     "try_statement", "return_statement", "break_statement", "continue_statement",
-    "global_statement", "echo_statement", "goto_statement", "function_definition",
-    "const_declaration",
+    "global_declaration", "unset_statement", "echo_statement", "goto_statement",
+    "function_definition", "const_declaration", "catch_clause", "case_statement",
+    "default_statement",
 })
 
 TRANSPARENT_NODE_TYPES = frozenset({
-    "compound_statement", "else_clause", "catch_clause", "finally_clause",
-    "switch_block", "case_statement", "default_statement",
+    "compound_statement", "else_clause", "finally_clause", "switch_block",
 })
 
 STATEMENT_TYPE_MAP = {
+    "expression_statement": "expr_stmt",
     "if_statement": "if",
     "else_if_clause": "if",
     "foreach_statement": "for",
@@ -38,11 +39,15 @@ STATEMENT_TYPE_MAP = {
     "return_statement": "return",
     "break_statement": "break",
     "continue_statement": "continue",
-    "global_statement": "global",
+    "global_declaration": "global_decl",
+    "unset_statement": "unset",
     "echo_statement": "echo",
     "goto_statement": "goto",
     "function_definition": "function_def",
     "const_declaration": "assign",
+    "catch_clause": "catch",
+    "case_statement": "switch_case",
+    "default_statement": "switch_case",
 }
 
 BLOCK_TYPE_BY_FIELD = {
@@ -111,19 +116,43 @@ def _lhs_identifiers_of(node) -> List[object]:
 SINK_FLAGS = {
     "is_process_exec": SinkFlag(exact=frozenset({"exec", "shell_exec", "system", "passthru"})),
     "is_db_query": SinkFlag(
-        exact=frozenset({"mysqli_query"}),
+        exact=frozenset({"mysqli_query", "DB::update", "DB::insert", "DB::delete"}),
         suffix=frozenset({"->query", "->exec"}),
+        substring=frozenset({"DB::query"}),
     ),
     "is_dynamic_eval": SinkFlag(exact=frozenset({"eval", "create_function"})),
     "is_deserialization": SinkFlag(exact=frozenset({"unserialize"})),
     "is_file_io": SinkFlag(exact=frozenset({"fopen", "file_get_contents", "unlink"})),
-    "is_network_call": SinkFlag(exact=frozenset({"curl_exec", "file_get_contents"})),
+    "is_network_call": SinkFlag(exact=frozenset({"curl_exec"})),
     "is_output_render": SinkFlag(),  # "echo"/"print" aren't calls; handled via statement_type == "echo" in feature_extractor.py
 }
+STDLIB_CALL_NAMES = frozenset({
+    "addslashes", "array_filter", "array_key_exists", "array_map", "array_merge", "array_pop",
+    "array_push", "array_shift", "array_slice", "array_unique", "array_values", "base64_decode",
+    "base64_encode", "basename", "chdir", "chmod", "class_exists", "count", "crc32", "curl_exec",
+    "date", "defined", "define", "dirname", "empty", "exec", "explode", "extension_loaded",
+    "file_exists", "file_get_contents", "file_put_contents", "filter_var", "fopen", "fread", "fwrite",
+    "get_class", "gettype", "header", "header_remove", "htmlentities", "htmlspecialchars", "implode",
+    "in_array", "intval", "is_array", "is_bool", "is_callable", "is_dir", "is_file", "is_int",
+    "is_null", "is_numeric", "is_string", "isset", "json_decode", "json_encode", "ltrim",
+    "md5", "mkdir", "mysql_real_escape_string", "number_format", "openssl_encrypt", "openssl_decrypt",
+    "ord", "parse_url", "passthru", "pathinfo", "php_uname", "preg_match", "preg_match_all",
+    "preg_replace", "print_r", "rawurldecode", "rawurlencode", "realpath", "rename", "rmdir",
+    "rtrim", "serialize", "setcookie", "session_destroy", "session_start", "shell_exec", "sprintf",
+    "strlen", "str_replace", "strpos", "strtolower", "strtoupper", "substr",
+    "system", "time", "trim", "unlink", "unset", "unserialize", "urldecode", "urlencode", "var_dump",
+    "var_export", "error_reporting", "floor", "__",
+})
+# PHP Manual 8.x: internal functions are runtime/extension dependent (the
+# documented source of truth is get_defined_functions()['internal']; see
+# php.net/manual/en/function.get-defined-functions.php). The prefixes below
+# are the explicitly requested common built-in/extension families, not a
+# claim that every matching function exists in every PHP installation.
+STDLIB_PREFIXES = frozenset({"mysqli_", "preg_", "str_", "array_", "json_", "mb_", "curl_", "file_"})
 
 # Category E sanitizer signatures, transcribed verbatim from context.md.
 SANITIZER_NAMES = SinkFlag(exact=frozenset({
-    "htmlspecialchars", "filter_var", "mysqli_real_escape_string",
+    "htmlspecialchars", "htmlentities", "filter_var", "mysqli_real_escape_string",
 }))
 
 CONCAT_OR_FORMAT_NODE_TYPES = frozenset({"binary_expression", "encapsed_string"})
@@ -156,6 +185,8 @@ SCHEMA = LanguageFeatureSchema(
     lhs_identifiers_of=_lhs_identifiers_of,
     sink_flags=SINK_FLAGS,
     sanitizer_names=SANITIZER_NAMES,
+    stdlib_call_names=STDLIB_CALL_NAMES,
+    stdlib_prefixes=STDLIB_PREFIXES,
     identifier_node_type="variable_name",
     concat_or_format_node_types=CONCAT_OR_FORMAT_NODE_TYPES,
     concat_operator=".",
