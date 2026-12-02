@@ -31,6 +31,19 @@ pairs:
 # Aktifkan log debug secara default (bisa dioverride lewat -v saat pakai CLI flag).
 verbose: false
 
+# Sintesis kode AST lokal untuk advisory tidak dijalankan kecuali diaktifkan.
+allow_synthetic_fallback: false
+
+# Filter sumber mode features. Path tanpa ekstensi (snippet) tetap diperiksa dari isi kode.
+feature_file_filters:
+  extensions:
+    go: [.go]
+    python: [.py, .pyi]
+    javascript: [.js, .jsx, .mjs, .cjs]
+    typescript: [.ts, .tsx]
+    php: [.php, .phtml, .inc, .phps]
+  excluded_patterns: ["*.min.js", "*.min.css", "vendor/", "node_modules/", "dist/", "third_party/"]
+
 # ------------------------------------------------------------
 # Mode "classify" (menu 3): klasifikasi ML + XAI,
 # membandingkan data MENTAH vs data hasil SPLIT (mode features).

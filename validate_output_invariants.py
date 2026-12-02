@@ -37,37 +37,25 @@ def check(df):
     if len(bad_label) > 0:
         errors.append(f"[label] {len(bad_label)} baris nilainya di luar {{0,1}}")
 
-    # 4. vulnerability_type harus konsisten dengan label statement.
-    if "vulnerability_type" not in df.columns:
-        errors.append("[vulnerability_type] kolom tidak ditemukan")
-    else:
-        vulnerability_type = df["vulnerability_type"].astype("string").str.strip()
-        vulnerable_with_none = df[
-            df["label"].eq(1) & vulnerability_type.str.lower().eq("none").fillna(False)
-        ]
-        if len(vulnerable_with_none) > 0:
-            errors.append(
-                f"[vulnerability_type] {len(vulnerable_with_none)} baris label=1 "
-                f"bernilai 'none', contoh statement_id: "
-                f"{vulnerable_with_none.iloc[0]['statement_id']}"
-            )
+    labels = pd.to_numeric(df["label"], errors="coerce")
+    vulnerability_types = df["vulnerability_type"].fillna("").astype(str).str.strip().str.lower()
+    bad_zero_type = (labels == 0) & (vulnerability_types != "none")
+    if bad_zero_type.any():
+        errors.append(
+            f"[vulnerability_type] {int(bad_zero_type.sum())} baris label 0 harus bernilai 'none'"
+        )
+    bad_one_type = (labels == 1) & vulnerability_types.isin({"", "none", "unknown"})
+    if bad_one_type.any():
+        errors.append(
+            f"[vulnerability_type] {int(bad_one_type.sum())} baris label 1 tidak boleh kosong, 'none', atau 'unknown'"
+        )
 
-        unchanged_not_none = df[
-            df["label"].eq(0) & ~vulnerability_type.eq("none").fillna(False)
-        ]
-        if len(unchanged_not_none) > 0:
-            errors.append(
-                f"[vulnerability_type] {len(unchanged_not_none)} baris label=0 "
-                f"tidak bernilai 'none', contoh statement_id: "
-                f"{unchanged_not_none.iloc[0]['statement_id']}"
-            )
-
-    # 5. line_start harus <= line_end
+    # 4. line_start harus <= line_end
     bad_lines = df[df["line_start"] > df["line_end"]]
     if len(bad_lines) > 0:
         errors.append(f"[line_start/line_end] {len(bad_lines)} baris line_start > line_end")
 
-    # 6. INTI PALING PENTING: untuk statement leaf (is_compound=False, tanpa anak),
+    # 5. INTI PALING PENTING: untuk statement leaf (is_compound=False, tanpa anak),
     #    is_same harus PERSIS kebalikan dari label.
     #    Statement leaf yang teksnya identik antara vulnerable/fixed WAJIB label=0,
     #    dan yang teksnya beda WAJIB label=1. Kalau ketemu kontradiksi di sini,
@@ -85,7 +73,7 @@ def check(df):
                 f"Contoh statement_id: {mismatch.iloc[0]['statement_id']}"
             )
 
-    # 7. num_direct_children harus cocok sama jumlah anak yang beneran ada di data
+    # 6. num_direct_children harus cocok sama jumlah anak yang beneran ada di data
     actual_children_count = df["parent_statement_id"].value_counts()
 
     def children_ok(row):

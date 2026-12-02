@@ -32,10 +32,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 import pandas as pd
 
-from .config import is_url
+from .config import DEFAULT_ALLOW_SYNTHETIC_FALLBACK, is_url
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,42 @@ CANONICAL_COLUMNS: List[str] = [
     "commit_msg",
     "granularity",
 ]
+
+COMMIT_HASH_ALIASES = (
+    "commit_hash", "hash", "sha", "commit", "commit_id", "commit_sha",
+    "fix_commit", "fixing_commit",
+)
+
+# Canonical vulnerability labels for commonly encountered CWE identifiers.
+# Keys are numeric CWE IDs so all loader branches use the same normalization.
+CWE_VULNERABILITY_TYPES = {
+    "20": "Improper Input Validation",
+    "22": "Path Traversal",
+    "23": "Path Traversal",
+    "73": "Path Traversal",
+    "74": "Injection",
+    "77": "Command Injection",
+    "78": "Command Injection",
+    "79": "XSS",
+    "89": "SQL Injection",
+    "94": "Code Execution",
+    "116": "XSS",
+    "200": "Information Disclosure",
+    "212": "Information Disclosure",
+    "255": "Credential Management",
+    "284": "Broken Access Control",
+    "287": "Improper Authentication",
+    "327": "Weak Cryptography",
+    "345": "Improper Verification of Data Authenticity",
+    "352": "CSRF",
+    "434": "Unrestricted File Upload",
+    "502": "Insecure Deserialization",
+    "532": "Information Disclosure",
+    "534": "Information Disclosure",
+    "611": "XXE",
+    "639": "Broken Access Control",
+    "918": "SSRF",
+}
 
 # Maps language names, file extensions, and package ecosystems to canonical names.
 LANGUAGE_ALIASES: Dict[str, str] = {
@@ -124,6 +161,7 @@ INVALID_CODE_PLACEHOLDERS = frozenset({
 })
 
 _CVE_OR_GHSA_RE = re.compile(r"(CVE-\d{4}-\d+|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})", re.IGNORECASE)
+_CWE_NUMBER_RE = re.compile(r"\bCWE[-_ ]?(\d+)\b", re.IGNORECASE)
 _SUMMARY_PKG_ECO_RE = re.compile(r"published\s+for\s*([^\s(]+)\s*\(([^)]+)\)", re.IGNORECASE)
 _PAREN_TOKEN_RE = re.compile(r"\(([^)]+)\)")
 _FUNC_NAME_PATTERNS = [
@@ -131,12 +169,105 @@ _FUNC_NAME_PATTERNS = [
     re.compile(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
     re.compile(r"\bfunc\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\("),
     re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]"),
-    re.compile(r"\b(?:public|private|protected|static|\s)+[\w<>\[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
 ]
+_CONTROL_FLOW_NAMES = frozenset({"if", "for", "foreach", "while", "switch", "catch", "return", "do", "else"})
 
 
 def _norm_col(col: str) -> str:
     return re.sub(r"[\s\-]+", "_", str(col).strip().lower())
+
+
+def _commit_hash_from_row(row: pd.Series, col_map: Dict[str, str]) -> str:
+    """Read the first populated hash value from the shared commit aliases."""
+    for alias in COMMIT_HASH_ALIASES:
+        col = col_map.get(_norm_col(alias))
+        if col is None:
+            continue
+        value = row.get(col)
+        if value is not None and not pd.isna(value):
+            value = str(value).strip()
+            if value and value.lower() != "nan":
+                return value
+    return ""
+
+
+def _repo_from_url(value: Any) -> str:
+    """Normalize a repository URL to a stable host/path identifier."""
+    if value is None or pd.isna(value):
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() == "nan":
+        return ""
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    if not parsed.netloc:
+        return text.rstrip("/")
+    path = parsed.path.strip("/")
+    if path.lower().endswith(".git"):
+        path = path[:-4]
+    if parsed.netloc.lower().endswith("github.com"):
+        return path
+    return f"{parsed.netloc}/{path}".rstrip("/")
+
+
+def _file_paths_as_scalar(value: Any) -> str:
+    """Preserve list-valued file paths in one scalar CSV field.
+
+    HuggingFace exports can serialize a NumPy-style list without commas; a
+    normal Python literal parser then joins adjacent quoted paths.
+    """
+    if value is None or (not isinstance(value, (list, tuple)) and pd.isna(value)):
+        return ""
+    if isinstance(value, (list, tuple)):
+        paths = [str(item).strip() for item in value if str(item).strip()]
+    else:
+        text = str(value).strip()
+        if not text or text.lower() == "nan":
+            return ""
+        quoted_paths = re.findall(r"['\"]([^'\"]+)['\"]", text)
+        if text.startswith(("[", "(")) and quoted_paths:
+            paths = [path.strip() for path in quoted_paths if path.strip()]
+        else:
+            paths = [text]
+    return ";".join(paths)
+
+
+def _cwe_vulnerability_type(value: Any, cwe_name: Any = "") -> str:
+    """Map a CWE value through the shared table, retaining unmapped IDs."""
+    raw = "" if value is None or pd.isna(value) else str(value).strip()
+    name = "" if cwe_name is None or pd.isna(cwe_name) else str(cwe_name).strip()
+    if not raw and not name:
+        return ""
+    match = _CWE_NUMBER_RE.search(raw) or _CWE_NUMBER_RE.search(name)
+    number = raw if raw.isdigit() else (match.group(1) if match else "")
+    if number:
+        return CWE_VULNERABILITY_TYPES.get(number, f"CWE-{number}")
+    if raw:
+        # Keep explicit non-numeric source identifiers such as NVD-CWE-noinfo.
+        return raw.replace("NVD-", "")
+    return name
+
+
+def _vulnerability_type_from_row(row: pd.Series, col_map: Dict[str, str]) -> str:
+    for alias in ("vulnerability_type", "vuln_type", "category", "attack_type", "flaw_type"):
+        column = col_map.get(alias)
+        if column is None:
+            continue
+        value = row.get(column)
+        if value is None or pd.isna(value) or not str(value).strip():
+            continue
+        text = str(value).strip()
+        if text.lower() in {"unknown", "none", "nan"}:
+            continue
+        if _CWE_NUMBER_RE.search(text) or text.isdigit():
+            return _cwe_vulnerability_type(text)
+        return text
+
+    cwe_columns = [col_map[key] for key in ("cwe_id", "cwe", "cwe_name") if key in col_map]
+    if cwe_columns:
+        cwe_id = row.get(col_map.get("cwe_id") or col_map.get("cwe"), "")
+        cwe_name = row.get(col_map.get("cwe_name", ""), "")
+        return _cwe_vulnerability_type(cwe_id, cwe_name) or "unknown"
+    return ""
 
 
 def normalize_language(raw_lang: Any, code: str = "", file_path: str = "", summary: str = "") -> str:
@@ -223,7 +354,7 @@ def infer_language_from_code(code: str) -> str:
     if s.endswith(";"):
         return "javascript"
 
-    return "python"
+    return "unknown"
 
 
 def infer_vulnerability_type(title_or_text: str, code: str = "", default: str = "Vulnerability") -> str:
@@ -262,7 +393,7 @@ def _extract_method_name(code: str, fallback: str) -> str:
         return fallback
     for pattern in _FUNC_NAME_PATTERNS:
         m = pattern.search(code)
-        if m:
+        if m and m.group(1).lower() not in _CONTROL_FLOW_NAMES:
             return m.group(1)
     return fallback
 
@@ -382,6 +513,31 @@ def _split_unified_diff(patch: str) -> Tuple[str, str]:
             vuln_lines.append(content)
             fixed_lines.append(content)
     return "\n".join(vuln_lines).strip(), "\n".join(fixed_lines).strip()
+
+
+def _split_unified_diff_by_file(diff: str) -> List[Tuple[str, str, str]]:
+    """Reconstruct vulnerable/fixed snippets independently for each changed file."""
+    if not isinstance(diff, str) or not diff.strip():
+        return []
+    starts = [match.start() for match in re.finditer(r"(?m)^diff --git ", diff)]
+    if not starts:
+        return []
+    starts.append(len(diff))
+    per_file: List[Tuple[str, str, str]] = []
+    for start, end in zip(starts, starts[1:]):
+        chunk = diff[start:end]
+        header = re.search(r"(?m)^diff --git a/(.*?) b/(.*?)\s*$", chunk)
+        if header is None:
+            continue
+        file_path = header.group(2).strip().strip('"')
+        hunk_lines = [
+            line for line in chunk.splitlines()
+            if line.startswith(("@@", " ", "+", "-"))
+        ]
+        vulnerable, fixed = _split_unified_diff("\n".join(hunk_lines))
+        if vulnerable.strip() or fixed.strip():
+            per_file.append((file_path, vulnerable, fixed))
+    return per_file
 
 
 def synthesize_advisory_code_pair(
@@ -780,6 +936,7 @@ def load_dataset(
     input_path: Union[str, Path],
     max_rows: Optional[int] = None,
     fetch_github: bool = True,
+    allow_synthetic_fallback: Optional[bool] = None,
 ) -> pd.DataFrame:
     """
     Loads a CSV dataset from `input_path` (local path or URL), optionally
@@ -798,13 +955,19 @@ def load_dataset(
         logger.info(f"Loading input dataset from {input_path}...")
 
     df = pd.read_csv(input_path, nrows=nrows, low_memory=False)
-    return normalize_dataframe(df, max_rows=nrows, fetch_github=fetch_github)
+    return normalize_dataframe(
+        df,
+        max_rows=nrows,
+        fetch_github=fetch_github,
+        allow_synthetic_fallback=allow_synthetic_fallback,
+    )
 
 
 def normalize_dataframe(
     df: pd.DataFrame,
     max_rows: Optional[int] = None,
     fetch_github: bool = True,
+    allow_synthetic_fallback: Optional[bool] = None,
 ) -> pd.DataFrame:
     """
     Normalizes an in-memory DataFrame of any supported vulnerability dataset
@@ -816,6 +979,9 @@ def normalize_dataframe(
     if max_rows is not None and int(max_rows) > 0 and len(df) > int(max_rows):
         df = df.head(int(max_rows)).copy()
 
+    if allow_synthetic_fallback is None:
+        allow_synthetic_fallback = DEFAULT_ALLOW_SYNTHETIC_FALLBACK
+
     col_map = {_norm_col(c): c for c in df.columns}
 
     # Case 1: Already has both `vulnerable_code` and `fixed_code` (e.g. cve_fix_pairs.csv)
@@ -825,12 +991,87 @@ def normalize_dataframe(
             out["vulnerable_code"] = out[col_map["vulnerable_code"]]
         if col_map["fixed_code"] != "fixed_code":
             out["fixed_code"] = out[col_map["fixed_code"]]
+
+        # load_dataset normalizes once, and FeatureExtractionPipeline normalizes
+        # its input again. Keep the original diff column for traceability, but
+        # do not expand it a second time after it has already produced per-file
+        # rows (which would multiply multi-file diffs on every pass).
+        diff_already_expanded = bool(df.attrs.get("_diff_with_context_expanded", False))
+        if "diff_with_context" in col_map and not diff_already_expanded:
+            expanded_rows: List[pd.Series] = []
+            for _, source_row in out.iterrows():
+                per_file_diffs = _split_unified_diff_by_file(source_row.get(col_map["diff_with_context"], ""))
+                if not per_file_diffs:
+                    expanded_rows.append(source_row)
+                    continue
+                for file_path, vulnerable, fixed in per_file_diffs:
+                    file_row = source_row.copy()
+                    file_row["vulnerable_code"] = vulnerable
+                    file_row["fixed_code"] = fixed
+                    file_row["file"] = file_path
+                    file_row["language"] = normalize_language(
+                        None,
+                        code=vulnerable or fixed,
+                        file_path=file_path,
+                        summary=str(source_row.get(col_map.get("cve_description", ""), "") or ""),
+                    )
+                    expanded_rows.append(file_row)
+            if expanded_rows:
+                out = pd.DataFrame(expanded_rows).reset_index(drop=True)
+                out.attrs["_diff_with_context_expanded"] = True
+
+        def nonempty(value: Any) -> bool:
+            if value is None or pd.isna(value):
+                return False
+            return bool(str(value).strip()) and str(value).strip().lower() != "nan"
+
         for col in CANONICAL_COLUMNS:
             if col not in out.columns:
-                if col in col_map:
-                    out[col] = out[col_map[col]]
-                else:
-                    out[col] = "method" if col == "granularity" else ""
+                out[col] = "method" if col == "granularity" else ""
+
+        if "repo_url" in col_map:
+            repo_source = col_map["repo_url"]
+            out["repo"] = [
+                existing if nonempty(existing) else _repo_from_url(row.get(repo_source))
+                for existing, (_, row) in zip(out["repo"], out.iterrows())
+            ]
+        if "file_paths" in col_map:
+            file_source = col_map["file_paths"]
+            out["file"] = [
+                existing if nonempty(existing) else _file_paths_as_scalar(row.get(file_source))
+                for existing, (_, row) in zip(out["file"], out.iterrows())
+            ]
+        hf_diff_source = "diff_with_context" in col_map and ("repo_url" in col_map or "file_paths" in col_map)
+        method_alias = next((col_map[k] for k in ("function_name", "func_name", "symbol") if k in col_map), None)
+        if method_alias and not hf_diff_source:
+            out["method"] = [
+                existing if nonempty(existing) else str(row.get(method_alias, "") or "").strip()
+                for existing, (_, row) in zip(out["method"], out.iterrows())
+            ]
+        out["method"] = [
+            inferred if hf_diff_source else existing if nonempty(existing) else inferred
+            for existing, (_, row) in zip(out["method"], out.iterrows())
+            for inferred in [_extract_method_name(
+                str(row.get("vulnerable_code", "") or "") or str(row.get("fixed_code", "") or ""),
+                fallback="",
+            )]
+        ]
+        if hf_diff_source:
+            out["method"] = [
+                value if nonempty(value) else f"snippet_{idx}"
+                for idx, value in enumerate(out["method"])
+            ]
+        out["vulnerability_type"] = [
+            (
+                existing
+                if nonempty(existing)
+                and str(existing).strip().lower() not in {"unknown", "none", "nan"}
+                and not _CWE_NUMBER_RE.search(str(existing))
+                else _vulnerability_type_from_row(row, col_map)
+            )
+            for existing, (_, row) in zip(out["vulnerability_type"], out.iterrows())
+        ]
+        out["commit_hash"] = out.apply(lambda row: _commit_hash_from_row(row, col_map), axis=1)
         return out
 
     # Identify column roles across heterogeneous schemas
@@ -866,16 +1107,13 @@ def normalize_dataframe(
         "cve_id", "cve", "ghsa_id", "advisory_id", "id",
     ) if k in col_map), None)
     file_col = next((col_map[k] for k in (
-        "file", "file_path", "filename", "filepath", "location",
+        "file", "file_path", "filename", "filepath", "file_paths", "location",
     ) if k in col_map), None)
     method_col = next((col_map[k] for k in (
         "method", "function_name", "func_name", "symbol",
     ) if k in col_map), None)
     repo_col = next((col_map[k] for k in (
-        "repo", "repository", "project", "package",
-    ) if k in col_map), None)
-    commit_col = next((col_map[k] for k in (
-        "commit_hash", "commit", "commit_id", "sha",
+        "repo", "repository", "repo_url", "project", "package",
     ) if k in col_map), None)
     msg_col = next((col_map[k] for k in (
         "commit_msg", "title", "message", "description",
@@ -884,6 +1122,7 @@ def normalize_dataframe(
 
     gh_resolver = _GitHubAdvisoryResolver(enabled=fetch_github)
     normalized_rows: List[Dict[str, Any]] = []
+    skipped_advisory_no_commit_diff = 0
 
     for idx, row in df.iterrows():
         raw_summary = str(row.get(summary_col, "") or "") if summary_col else ""
@@ -899,6 +1138,10 @@ def normalize_dataframe(
 
         # 2. Extract / infer repository or package name
         repo = str(row.get(repo_col, "") or "").strip() if repo_col else ""
+        if not repo and "repo_url" in col_map:
+            repo = _repo_from_url(row.get(col_map["repo_url"]))
+        elif repo_col and _norm_col(repo_col) == "repo_url":
+            repo = _repo_from_url(repo)
         if not repo or repo.lower() == "nan":
             m_pkg = _SUMMARY_PKG_ECO_RE.search(raw_summary)
             if m_pkg:
@@ -920,7 +1163,9 @@ def normalize_dataframe(
 
         # 4. Determine language
         raw_lang_val = row.get(lang_col) if lang_col else None
-        raw_file_val = str(row.get(file_col, "") or "").strip() if file_col and not pd.isna(row.get(file_col)) else ""
+        raw_file_val = _file_paths_as_scalar(row.get(file_col)) if file_col else ""
+        if not raw_file_val and "file_paths" in col_map:
+            raw_file_val = _file_paths_as_scalar(row.get(col_map["file_paths"]))
         language = normalize_language(
             raw_lang_val,
             code=v_code or single_code or f_code,
@@ -929,7 +1174,7 @@ def normalize_dataframe(
         )
 
         # 5. Determine vulnerability type
-        raw_vtype = str(row.get(vtype_col, "") or "").strip() if vtype_col and not pd.isna(row.get(vtype_col)) else ""
+        raw_vtype = _vulnerability_type_from_row(row, col_map)
         if raw_vtype:
             vuln_type = raw_vtype
         else:
@@ -940,7 +1185,7 @@ def normalize_dataframe(
             )
 
         # 6. Determine safety / side assignment for single-code or link datasets
-        commit_hash = str(row.get(commit_col, "") or "").strip() if commit_col and not pd.isna(row.get(commit_col)) else ""
+        commit_hash = _commit_hash_from_row(row, col_map)
         granularity = str(row.get(col_map["granularity"], "") or "").strip() if "granularity" in col_map else ""
 
         if not v_code and not f_code and single_code:
@@ -972,6 +1217,9 @@ def normalize_dataframe(
                 if fetched_sha and not commit_hash:
                     commit_hash = fetched_sha
             else:
+                if not allow_synthetic_fallback:
+                    skipped_advisory_no_commit_diff += 1
+                    continue
                 pkg_slug = re.sub(r"[^A-Za-z0-9_]", "_", repo.split("/")[-1] if repo else f"adv_{idx}")
                 v_code, f_code = synthesize_advisory_code_pair(
                     language=language,
@@ -1022,7 +1270,9 @@ def normalize_dataframe(
             "granularity": granularity,
         })
 
-    return pd.DataFrame(normalized_rows, columns=CANONICAL_COLUMNS)
+    result = pd.DataFrame(normalized_rows, columns=CANONICAL_COLUMNS)
+    result.attrs["skipped_advisory_no_commit_diff"] = skipped_advisory_no_commit_diff
+    return result
 
 
 def ensure_binary_classes_for_classification(raw_df: pd.DataFrame) -> pd.DataFrame:

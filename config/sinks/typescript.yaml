@@ -1,0 +1,8 @@
+language: typescript
+rules:
+  is_process_exec: {cwe: CWE-78, exact: [child_process.exec, child_process.execSync, child_process.spawn, exec, execSync, spawn]}
+  is_db_query: {cwe: CWE-89, suffix: [.query, .raw]}
+  is_dynamic_eval: {cwe: CWE-94, exact: [eval, Function]}
+  is_deserialization: {cwe: CWE-502, exact: [JSON.parse]}
+  is_file_io: {cwe: CWE-22, substring: [fs.]}
+  is_network_call: {cwe: CWE-918, exact: [fetch, http.request], substring: [axios.]}
